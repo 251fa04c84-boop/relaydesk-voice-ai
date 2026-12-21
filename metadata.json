@@ -1,0 +1,6 @@
+{
+  "name": "RelayDesk",
+  "description": "Real-time Twilio Voice AI agent studio and live call desk powered by Gemini Live, ConversationRelay WebSockets, and live function calling for Track 1 utility agents and Track 2 voice-first NPCs.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
