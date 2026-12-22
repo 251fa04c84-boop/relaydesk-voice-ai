@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
-import { timingSafeEqualStrings } from './security.ts';
 
 const PASSWORD_HASH_META_KEY = 'operator_password_hash';
 const PASSWORD_SETUP_AT_KEY = 'operator_setup_at';
+const SETUP_COMPLETED_KEY = 'operator_setup_completed';
+const USED_SETUP_TOKEN_HASH_KEY = 'operator_setup_token_used_hash';
+
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const WS_TICKET_TTL_MS = 30 * 1000;
+export const MIN_SETUP_TOKEN_LENGTH = 24;
+export const MIN_OPERATOR_PASSWORD_LENGTH = 12;
 
 export interface OperatorSession {
   tokenHash: string;
@@ -46,73 +50,186 @@ export function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
 
+function timingSafeCompareDigests(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
 export class OperatorAuthService {
   private readonly db: DatabaseSync;
   private readonly envPassword: string | null;
+  private readonly envSetupToken: string | null;
   private readonly sessionTtlMs: number;
   private readonly wsTickets = new Map<string, WsTicketEntry>();
 
-  constructor(db: DatabaseSync, options?: { envPassword?: string; sessionTtlMs?: number }) {
+  constructor(
+    db: DatabaseSync,
+    options?: {
+      envPassword?: string;
+      envSetupToken?: string;
+      sessionTtlMs?: number;
+    }
+  ) {
     this.db = db;
     const rawEnv = options?.envPassword ?? process.env.OPERATOR_PASSWORD ?? '';
     this.envPassword = rawEnv.trim().length > 0 ? rawEnv.trim() : null;
+
+    const rawSetup = options?.envSetupToken ?? process.env.OPERATOR_SETUP_TOKEN ?? '';
+    this.envSetupToken = rawSetup.trim().length > 0 ? rawSetup.trim() : null;
+
     this.sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   }
 
-  private getStoredPasswordHash(): string | null {
+  private getMetaValue(key: string): string | null {
     const row = this.db
       .prepare('SELECT value FROM meta WHERE key = ?')
-      .get(PASSWORD_HASH_META_KEY) as { value: string } | undefined;
+      .get(key) as { value: string } | undefined;
     return row?.value ?? null;
+  }
+
+  private isSetupCompleted(): boolean {
+    return (
+      this.getMetaValue(SETUP_COMPLETED_KEY) === 'true' ||
+      this.getMetaValue(PASSWORD_HASH_META_KEY) !== null
+    );
   }
 
   isSetupRequired(): boolean {
     if (this.envPassword) return false;
-    return this.getStoredPasswordHash() === null;
+    return !this.isSetupCompleted();
+  }
+
+  isBootstrapConfigured(): boolean {
+    if (this.envPassword || this.isSetupCompleted()) return false;
+    if (!this.envSetupToken || this.envSetupToken.length < MIN_SETUP_TOKEN_LENGTH) {
+      return false;
+    }
+    const usedHash = this.getMetaValue(USED_SETUP_TOKEN_HASH_KEY);
+    if (usedHash && timingSafeCompareDigests(hashToken(this.envSetupToken), usedHash)) {
+      return false;
+    }
+    return true;
   }
 
   usesEnvPassword(): boolean {
     return Boolean(this.envPassword);
   }
 
-  claimInitialPassword(password: string): { ok: true; token: string; expiresAt: number } | { ok: false; status: number; error: string } {
+  claimInitialPassword(params: {
+    setupToken: string;
+    password: string;
+  }): { ok: true; token: string; expiresAt: number } | { ok: false; status: number; error: string } {
     if (this.envPassword) {
       return {
         ok: false,
         status: 409,
-        error: 'Operator password is already managed by the OPERATOR_PASSWORD environment variable.',
+        error: 'Operator access is already managed by server configuration.',
       };
     }
-    if (password.trim().length < 10) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'Choose an operator password of at least 10 characters.',
-      };
-    }
-    const existing = this.getStoredPasswordHash();
-    if (existing) {
+
+    if (this.isSetupCompleted()) {
       return {
         ok: false,
         status: 409,
-        error: 'Operator access has already been claimed. Please sign in.',
+        error: 'Operator initialization is permanently closed. Please sign in.',
+      };
+    }
+
+    if (!this.envSetupToken || this.envSetupToken.length < MIN_SETUP_TOKEN_LENGTH) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Operator initialization is locked. Configure OPERATOR_PASSWORD or a high-entropy OPERATOR_SETUP_TOKEN (24+ characters) on the server.',
+      };
+    }
+
+    const candidateToken = params.setupToken.trim();
+    if (!candidateToken) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'A valid one-time setup secret is required.',
+      };
+    }
+
+    if (!timingSafeCompareDigests(candidateToken, this.envSetupToken)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Invalid one-time setup secret.',
+      };
+    }
+
+    // Reject if the configured setup token was already consumed previously
+    const consumedHash = this.getMetaValue(USED_SETUP_TOKEN_HASH_KEY);
+    if (consumedHash && timingSafeCompareDigests(hashToken(this.envSetupToken), consumedHash)) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'The configured setup secret has already been used. Rotate it or set OPERATOR_PASSWORD.',
+      };
+    }
+
+    const candidatePassword = params.password.trim();
+    if (candidatePassword.length < MIN_OPERATOR_PASSWORD_LENGTH) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Choose an operator password of at least ${MIN_OPERATOR_PASSWORD_LENGTH} characters.`,
       };
     }
 
     const nowIso = new Date().toISOString();
-    const hashed = hashPassword(password.trim());
-    const insert = this.db.prepare(
-      'INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES (?, ?, ?)'
-    );
-    const result = insert.run(PASSWORD_HASH_META_KEY, hashed, nowIso);
-    if (Number(result.changes) === 0) {
+    const hashedPassword = hashPassword(candidatePassword);
+    const setupTokenHash = hashToken(this.envSetupToken);
+
+    // Atomic IMMEDIATE write transaction guarantees strictly one concurrent caller can win
+    try {
+      this.db.exec('BEGIN IMMEDIATE;');
+
+      const alreadyDone = this.isSetupCompleted();
+      if (alreadyDone) {
+        this.db.exec('ROLLBACK;');
+        return {
+          ok: false,
+          status: 409,
+          error: 'Operator initialization is permanently closed. Please sign in.',
+        };
+      }
+
+      const insert = this.db.prepare(
+        'INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES (?, ?, ?)'
+      );
+      const pwdInsert = insert.run(PASSWORD_HASH_META_KEY, hashedPassword, nowIso);
+      const doneInsert = insert.run(SETUP_COMPLETED_KEY, 'true', nowIso);
+
+      if (Number(pwdInsert.changes) === 0 || Number(doneInsert.changes) === 0) {
+        this.db.exec('ROLLBACK;');
+        return {
+          ok: false,
+          status: 409,
+          error: 'Operator initialization is permanently closed. Please sign in.',
+        };
+      }
+
+      insert.run(PASSWORD_SETUP_AT_KEY, nowIso, nowIso);
+      insert.run(USED_SETUP_TOKEN_HASH_KEY, setupTokenHash, nowIso);
+      this.db.exec('COMMIT;');
+    } catch {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Transaction may already be closed
+      }
       return {
         ok: false,
         status: 409,
-        error: 'Operator access has already been claimed. Please sign in.',
+        error: 'Operator initialization could not be completed. Please retry or sign in.',
       };
     }
-    insert.run(PASSWORD_SETUP_AT_KEY, nowIso, nowIso);
+
     const session = this.createSession('Operator');
     return { ok: true, ...session };
   }
@@ -121,9 +238,9 @@ export class OperatorAuthService {
     const candidate = password.trim();
     if (!candidate) return false;
     if (this.envPassword) {
-      return timingSafeEqualStrings(candidate, this.envPassword);
+      return timingSafeCompareDigests(candidate, this.envPassword);
     }
-    const stored = this.getStoredPasswordHash();
+    const stored = this.getMetaValue(PASSWORD_HASH_META_KEY);
     if (!stored) return false;
     return verifyPasswordHash(candidate, stored);
   }
@@ -213,7 +330,7 @@ export class OperatorAuthService {
     if (!session) {
       res.status(401).json({
         error: this.isSetupRequired()
-          ? 'Operator setup required before accessing RelayDesk.'
+          ? 'Operator initialization required before accessing RelayDesk.'
           : 'Sign in required to access this endpoint.',
         setupRequired: this.isSetupRequired(),
       });

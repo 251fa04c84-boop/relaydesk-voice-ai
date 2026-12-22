@@ -43,6 +43,7 @@ const EMPTY_SNAPSHOT: AppStateSnapshot = {
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [bootstrapConfigured, setBootstrapConfigured] = useState(false);
   const [usesEnvPassword, setUsesEnvPassword] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
 
@@ -69,11 +70,13 @@ export default function App() {
         if (!res.ok) throw new Error('Auth status check failed.');
         const data = (await res.json()) as {
           setupRequired: boolean;
+          bootstrapConfigured?: boolean;
           usesEnvPassword: boolean;
           authenticated: boolean;
         };
         if (!cancelled) {
           setSetupRequired(Boolean(data.setupRequired));
+          setBootstrapConfigured(Boolean(data.bootstrapConfigured));
           setUsesEnvPassword(Boolean(data.usesEnvPassword));
           setAuthReady(true);
         }
@@ -405,6 +408,7 @@ export default function App() {
     return (
       <AuthGate
         setupRequired={setupRequired}
+        bootstrapConfigured={bootstrapConfigured}
         usesEnvPassword={usesEnvPassword}
         onAuthenticated={handleAuthenticated}
       />

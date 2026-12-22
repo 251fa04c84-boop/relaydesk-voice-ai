@@ -37,7 +37,8 @@ Uses Node.js built-in `node:sqlite` (`DatabaseSync`) with `PRAGMA foreign_keys =
 
 1. **Operator Authentication (`server/auth.ts`)**:
    - `OPERATOR_PASSWORD` takes precedence whenever set.
-   - Otherwise, first-run `POST /api/auth/setup` atomically claims a `scrypt`-hashed password (min 10 chars) and permanently locks afterward (`409`).
+   - Otherwise, one-time `POST /api/auth/setup` **fails closed (`503`)** unless a high-entropy `OPERATOR_SETUP_TOKEN` (24+ characters) is configured on the server, verifies it using timing-safe SHA-256 digest comparison under strict per-IP (5/15m) and global (20/15m) rate limits, and requires a password of 12+ characters.
+   - Initialization executes inside an atomic SQLite `BEGIN IMMEDIATE` transaction storing `operator_password_hash`, `operator_setup_completed`, and `operator_setup_token_used_hash`, permanently closing bootstrap (`409`) and preventing reuse of the consumed token even across restarts.
    - Browser sessions use opaque 32-byte Bearer tokens kept strictly in React memory (no `localStorage`).
    - WebSockets (`/ws/events`, `/ws/live`) require both valid `Origin` checks and single-use 30-second tickets issued via `POST /api/auth/ws-ticket`.
 2. **Twilio Fail-Closed Verification (`server/security.ts`)**:

@@ -60,6 +60,7 @@ export interface RelayDeskServerOptions {
   dbPath?: string;
   nodeEnv?: string;
   operatorPassword?: string;
+  operatorSetupToken?: string;
   twilioAccountSid?: string;
   twilioAuthToken?: string;
   twilioPhoneNumber?: string;
@@ -109,6 +110,7 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   const store = new RelayDeskStore(dbHandle.db);
   const auth = new OperatorAuthService(dbHandle.db, {
     envPassword: options.operatorPassword,
+    envSetupToken: options.operatorSetupToken,
   });
 
   const twilioAccountSid = options.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '';
@@ -214,6 +216,7 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
     const session = auth.validateBearerToken(req.headers.authorization);
     res.json({
       setupRequired: auth.isSetupRequired(),
+      bootstrapConfigured: auth.isBootstrapConfigured(),
       usesEnvPassword: auth.usesEnvPassword(),
       authenticated: Boolean(session),
       operatorLabel: session?.operatorLabel ?? null,
@@ -222,11 +225,15 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
 
   app.post('/api/auth/setup', (req: Request, res: Response) => {
     const ip = getClientIp(req);
-    if (!enforceLimit(req, res, `auth-setup:${ip}`, 10, 15 * 60_000, 'Too many setup attempts. Try again later.')) {
+    if (!enforceLimit(req, res, `auth-setup:${ip}`, 5, 15 * 60_000, 'Too many setup attempts. Try again later.')) {
       return;
     }
+    if (!enforceLimit(req, res, 'auth-setup-global', 20, 15 * 60_000, 'Setup rate limit reached. Try again later.')) {
+      return;
+    }
+    const setupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const claimed = auth.claimInitialPassword(password);
+    const claimed = auth.claimInitialPassword({ setupToken, password });
     if (!claimed.ok) {
       res.status(claimed.status).json({ error: claimed.error });
       return;

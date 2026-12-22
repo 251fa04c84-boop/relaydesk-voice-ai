@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import { createRelayDeskServer, type RelayDeskServerOptions } from '../server/app.ts';
 import { computeTwilioSignature } from '../server/security.ts';
+
+function generateSetupToken(): string {
+  return crypto.randomBytes(24).toString('base64url');
+}
 
 async function startTempServer(options: RelayDeskServerOptions = {}) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-test-'));
@@ -68,12 +74,18 @@ function connectWs(
 }
 
 test('auth protects operator APIs, hides private data from /api/health, and locks first-run setup', async () => {
-  const srv = await startTempServer({ twilioPhoneNumber: '+14155550101' });
+  const setupToken = generateSetupToken();
+  const srv = await startTempServer({
+    twilioPhoneNumber: '+14155550101',
+    operatorSetupToken: setupToken,
+  });
   try {
-    // Public health check exposes readiness booleans only — no phone numbers or transcripts
+    // Public health check exposes readiness booleans only — no phone numbers, transcripts, or setup secrets
     const healthRes = await fetch(`${srv.baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const healthBody = (await healthRes.json()) as Record<string, unknown>;
+    const healthRaw = await healthRes.text();
+    assert.equal(healthRaw.includes(setupToken), false);
+    const healthBody = JSON.parse(healthRaw) as Record<string, unknown>;
     assert.equal(healthBody.ok, true);
     assert.equal('twilioPhoneNumber' in healthBody, false);
     assert.equal('calls' in healthBody, false);
@@ -102,11 +114,11 @@ test('auth protects operator APIs, hides private data from /api/health, and lock
       assert.equal(res.status, 401, `Expected 401 on ${init.method} ${route}, got ${res.status}`);
     }
 
-    // Weak setup password rejected
+    // Weak setup password (< 12 chars) rejected even with valid setup token
     const weakRes = await fetch(`${srv.baseUrl}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'short' }),
+      body: JSON.stringify({ setupToken, password: 'short-pwd' }),
     });
     assert.equal(weakRes.status, 400);
 
@@ -114,19 +126,30 @@ test('auth protects operator APIs, hides private data from /api/health, and lock
     const setupRes = await fetch(`${srv.baseUrl}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'StrongOperatorPassword!42' }),
+      body: JSON.stringify({ setupToken, password: 'StrongOperatorPassword!42' }),
     });
     assert.equal(setupRes.status, 201);
     const setupBody = (await setupRes.json()) as { token: string };
     assert.ok(setupBody.token.length > 20);
 
-    // Setup is permanently locked afterward
+    // Setup is permanently locked afterward even with the original setup token
     const repeatSetup = await fetch(`${srv.baseUrl}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'AnotherPassword!42' }),
+      body: JSON.stringify({ setupToken, password: 'AnotherPassword!42' }),
     });
     assert.equal(repeatSetup.status, 409);
+
+    // Outbound Twilio calls stay disabled by default even for signed-in operators
+    const outboundBlocked = await fetch(`${srv.baseUrl}/api/twilio/call`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${setupBody.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ to: '+14155550199' }),
+    });
+    assert.equal(outboundBlocked.status, 403);
 
     // Wrong login rejected
     const badLogin = await fetch(`${srv.baseUrl}/api/auth/login`, {
@@ -157,6 +180,217 @@ test('auth protects operator APIs, hides private data from /api/health, and lock
     assert.equal(afterLogout.status, 401);
   } finally {
     await srv.cleanup();
+  }
+});
+
+test('bootstrap setup fails closed without high-entropy secret, hides secret, and rate-limits guesses', async () => {
+  // 1) Missing OPERATOR_SETUP_TOKEN and OPERATOR_PASSWORD fails closed with 503
+  const missingSrv = await startTempServer({ operatorPassword: '', operatorSetupToken: '' });
+  try {
+    const statusRes = await fetch(`${missingSrv.baseUrl}/api/auth/status`);
+    assert.equal(statusRes.status, 200);
+    const status = (await statusRes.json()) as { setupRequired: boolean; bootstrapConfigured: boolean };
+    assert.equal(status.setupRequired, true);
+    assert.equal(status.bootstrapConfigured, false);
+
+    const attempt = await fetch(`${missingSrv.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'FirstVisitorPassword!99' }),
+    });
+    assert.equal(attempt.status, 503);
+  } finally {
+    await missingSrv.cleanup();
+  }
+
+  // 2) Short / weak OPERATOR_SETUP_TOKEN (< 24 chars) fails closed with 503
+  const weakToken = 'too-short-secret';
+  const weakSrv = await startTempServer({ operatorPassword: '', operatorSetupToken: weakToken });
+  try {
+    const statusRes = await fetch(`${weakSrv.baseUrl}/api/auth/status`);
+    const statusRaw = await statusRes.text();
+    assert.equal(statusRaw.includes(weakToken), false);
+    const status = JSON.parse(statusRaw) as { setupRequired: boolean; bootstrapConfigured: boolean };
+    assert.equal(status.setupRequired, true);
+    assert.equal(status.bootstrapConfigured, false);
+
+    const attempt = await fetch(`${weakSrv.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken: weakToken, password: 'ValidOperatorPassword!99' }),
+    });
+    const attemptRaw = await attempt.text();
+    assert.equal(attempt.status, 503);
+    assert.equal(attemptRaw.includes(weakToken), false);
+  } finally {
+    await weakSrv.cleanup();
+  }
+
+  // 3) Configured high-entropy secret rejects missing/wrong secrets and rate-limits after 5 attempts
+  const setupToken = generateSetupToken();
+  const guardedSrv = await startTempServer({ operatorPassword: '', operatorSetupToken: setupToken });
+  try {
+    const healthRaw = await (await fetch(`${guardedSrv.baseUrl}/api/health`)).text();
+    const statusRaw = await (await fetch(`${guardedSrv.baseUrl}/api/auth/status`)).text();
+    assert.equal(healthRaw.includes(setupToken), false);
+    assert.equal(statusRaw.includes(setupToken), false);
+    const status = JSON.parse(statusRaw) as { setupRequired: boolean; bootstrapConfigured: boolean };
+    assert.equal(status.setupRequired, true);
+    assert.equal(status.bootstrapConfigured, true);
+
+    // Attempt 1: missing setupToken in request body
+    const missingBodyToken = await fetch(`${guardedSrv.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'ValidOperatorPassword!99' }),
+    });
+    assert.equal(missingBodyToken.status, 401);
+    assert.equal((await missingBodyToken.text()).includes(setupToken), false);
+
+    // Attempts 2-5: wrong setupToken values
+    for (let i = 0; i < 4; i++) {
+      const wrong = await fetch(`${guardedSrv.baseUrl}/api/auth/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          setupToken: `${generateSetupToken()}-wrong-${i}`,
+          password: 'ValidOperatorPassword!99',
+        }),
+      });
+      assert.equal(wrong.status, 401);
+      assert.equal((await wrong.text()).includes(setupToken), false);
+    }
+
+    // Attempt 6: per-IP rate limit kicks in (even with the correct token)
+    const rateLimited = await fetch(`${guardedSrv.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        setupToken,
+        password: 'ValidOperatorPassword!99',
+      }),
+    });
+    assert.equal(rateLimited.status, 429);
+    assert.ok(rateLimited.headers.get('retry-after'));
+  } finally {
+    await guardedSrv.cleanup();
+  }
+});
+
+test('concurrent bootstrap attempts allow strictly one winner and block token replay across restart and recovery', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-race-'));
+  const dbPath = path.join(tempDir, 'race.sqlite');
+  const setupToken = generateSetupToken();
+
+  try {
+    // Boot #1: fire 5 simultaneous valid setup attempts (matches per-IP limit of 5)
+    const first = await createRelayDeskServer({
+      dbPath,
+      mountViteDev: false,
+      nodeEnv: 'test',
+      operatorPassword: '',
+      operatorSetupToken: setupToken,
+    });
+    await new Promise<void>((resolve) => first.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr1 = first.server.address();
+    assert.ok(addr1 && typeof addr1 === 'object');
+    const url1 = `http://127.0.0.1:${addr1.port}`;
+
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        fetch(`${url1}/api/auth/setup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            setupToken,
+            password: `ConcurrentPassword!${idx}234`,
+          }),
+        }).then(async (res) => ({ status: res.status, body: await res.text() }))
+      )
+    );
+
+    const winners = responses.filter((r) => r.status === 201);
+    const conflicts = responses.filter((r) => r.status === 409);
+    assert.equal(winners.length, 1, `Expected exactly 1 setup winner, got statuses: ${responses.map((r) => r.status).join(',')}`);
+    assert.equal(conflicts.length, 4);
+    for (const r of responses) {
+      assert.equal(r.body.includes(setupToken), false);
+    }
+
+    await first.close();
+
+    // Boot #2: same DB and same OPERATOR_SETUP_TOKEN — bootstrap stays permanently closed
+    const second = await createRelayDeskServer({
+      dbPath,
+      mountViteDev: false,
+      nodeEnv: 'test',
+      operatorPassword: '',
+      operatorSetupToken: setupToken,
+    });
+    await new Promise<void>((resolve) => second.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr2 = second.server.address();
+    assert.ok(addr2 && typeof addr2 === 'object');
+    const url2 = `http://127.0.0.1:${addr2.port}`;
+
+    const statusAfterRestart = (await (await fetch(`${url2}/api/auth/status`)).json()) as {
+      setupRequired: boolean;
+      bootstrapConfigured: boolean;
+    };
+    assert.equal(statusAfterRestart.setupRequired, false);
+    assert.equal(statusAfterRestart.bootstrapConfigured, false);
+
+    const replayAfterRestart = await fetch(`${url2}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken, password: 'ReplayAfterRestart!99' }),
+    });
+    assert.equal(replayAfterRestart.status, 409);
+    await second.close();
+
+    // Recovery safeguard: if operator_password_hash and operator_setup_completed are removed
+    // WITHOUT rotating OPERATOR_SETUP_TOKEN, the consumed token hash still blocks reuse.
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb
+      .prepare('DELETE FROM meta WHERE key IN (?, ?)')
+      .run('operator_password_hash', 'operator_setup_completed');
+    rawDb.close();
+
+    const thirdSameToken = await createRelayDeskServer({
+      dbPath,
+      mountViteDev: false,
+      nodeEnv: 'test',
+      operatorPassword: '',
+      operatorSetupToken: setupToken,
+    });
+    await new Promise<void>((resolve) => thirdSameToken.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr3 = thirdSameToken.server.address();
+    assert.ok(addr3 && typeof addr3 === 'object');
+    const url3 = `http://127.0.0.1:${addr3.port}`;
+
+    const statusUnrotated = (await (await fetch(`${url3}/api/auth/status`)).json()) as {
+      setupRequired: boolean;
+      bootstrapConfigured: boolean;
+    };
+    assert.equal(statusUnrotated.setupRequired, true);
+    assert.equal(statusUnrotated.bootstrapConfigured, false);
+
+    const unrotatedReplay = await fetch(`${url3}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken, password: 'RecoveredPassword!99' }),
+    });
+    assert.equal(unrotatedReplay.status, 409);
+
+    // Wrong token during recovery still returns 401 (does not leak consumed-token state)
+    const wrongDuringRecovery = await fetch(`${url3}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken: generateSetupToken(), password: 'RecoveredPassword!99' }),
+    });
+    assert.equal(wrongDuringRecovery.status, 401);
+    await thirdSameToken.close();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 
@@ -430,6 +664,7 @@ test('outbound /api/twilio/call enforces opt-in, E.164, allowlist, cooldown, and
 test('SQLite persistence survives full server close and restart', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-persist-'));
   const dbPath = path.join(tempDir, 'persist.sqlite');
+  const setupToken = generateSetupToken();
 
   try {
     // Boot #1
@@ -437,18 +672,21 @@ test('SQLite persistence survives full server close and restart', async () => {
       dbPath,
       mountViteDev: false,
       nodeEnv: 'test',
+      operatorPassword: '',
+      operatorSetupToken: setupToken,
     });
     await new Promise<void>((resolve) => first.server.listen(0, '127.0.0.1', () => resolve()));
     const addr1 = first.server.address();
     assert.ok(addr1 && typeof addr1 === 'object');
     const url1 = `http://127.0.0.1:${addr1.port}`;
 
-    // Setup password, create custom agent, call, messages, and all tool records
+    // Setup password using one-time secret, create custom agent, call, messages, and all tool records
     const setupRes = await fetch(`${url1}/api/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'PersistentPassword!2026' }),
+      body: JSON.stringify({ setupToken, password: 'PersistentPassword!2026' }),
     });
+    assert.equal(setupRes.status, 201);
     const { token } = (await setupRes.json()) as { token: string };
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
@@ -498,11 +736,21 @@ test('SQLite persistence survives full server close and restart', async () => {
       dbPath,
       mountViteDev: false,
       nodeEnv: 'test',
+      operatorPassword: '',
+      operatorSetupToken: setupToken,
     });
     await new Promise<void>((resolve) => second.server.listen(0, '127.0.0.1', () => resolve()));
     const addr2 = second.server.address();
     assert.ok(addr2 && typeof addr2 === 'object');
     const url2 = `http://127.0.0.1:${addr2.port}`;
+
+    // Bootstrap remains permanently closed after restart even with original setup token
+    const replayRes = await fetch(`${url2}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken, password: 'AnotherPersistentPwd!2026' }),
+    });
+    assert.equal(replayRes.status, 409);
 
     // Verify password hash survived restart
     const loginRes = await fetch(`${url2}/api/auth/login`, {

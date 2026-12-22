@@ -31,6 +31,8 @@ Copy `.env.example` to `.env` and configure your server-side secrets:
 GEMINI_API_KEY="your_gemini_api_key"
 APP_URL="https://your-public-https-url"
 OPERATOR_PASSWORD="your-strong-operator-password"
+# Alternative one-time bootstrap secret (24+ random chars; remove after setup):
+OPERATOR_SETUP_TOKEN=""
 
 # Durable SQLite path (defaults to ./data/relaydesk.sqlite)
 DATA_DIR="./data"
@@ -46,7 +48,14 @@ ENABLE_OUTBOUND_CALLS="false"
 TWILIO_ALLOWED_DESTINATIONS=""
 ```
 
-If `OPERATOR_PASSWORD` is omitted in local/preview environments, the app shows a one-time **First-Run Operator Setup** form that hashes the chosen password with `scrypt` into SQLite and locks itself afterward.
+### Secure Initialization & Recovery
+
+- **Preferred (production):** Set `OPERATOR_PASSWORD` (12+ characters) in your server environment. First-run bootstrap is permanently bypassed and `/api/auth/setup` returns `409`.
+- **One-time bootstrap (when `OPERATOR_PASSWORD` is absent):** Generate a high-entropy secret (`node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`), set it as `OPERATOR_SETUP_TOKEN` (24+ characters), submit it once with your chosen password (12+ characters) on the **Initialize Operator Account** screen, and then remove `OPERATOR_SETUP_TOKEN` from your environment.
+- **Fail-closed default:** When neither `OPERATOR_PASSWORD` nor a valid `OPERATOR_SETUP_TOKEN` is set, `/api/auth/setup` returns `503` so no unauthenticated visitor can claim the operator account.
+- **Recovery (lost operator password):**
+  1. **Immediate override:** Set a new `OPERATOR_PASSWORD` in your server environment and restart. Any previously stored hash is overridden immediately.
+  2. **Re-run one-time bootstrap:** Stop the server, delete the `operator_password_hash` and `operator_setup_completed` rows from the `meta` table (and clear `sessions`) in `data/relaydesk.sqlite`, set a **brand-new** `OPERATOR_SETUP_TOKEN` (the previous token's SHA-256 hash remains blocked), start the server, and complete initialization once.
 
 ### 3. Development, testing, and production
 ```bash
