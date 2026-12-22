@@ -124,6 +124,10 @@ export interface ServerHealth {
   statusWebhookUrl: string;
   relayWsUrl: string;
   mediaWsUrl: string;
+  outboundCallsEnabled?: boolean;
+  destinationRestricted?: boolean;
+  allowlistCount?: number;
+  signatureVerificationEnforced?: boolean;
 }
 
 export interface HackathonDraft {

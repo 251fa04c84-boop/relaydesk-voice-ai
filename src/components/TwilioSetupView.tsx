@@ -7,6 +7,7 @@ interface TwilioSetupViewProps {
   health: ServerHealth | null;
   agents: VoiceAgent[];
   selectedAgent: VoiceAgent;
+  apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onSelectAgent: (id: string) => void;
   onCallStarted: (callId: string) => void;
 }
@@ -15,6 +16,7 @@ export function TwilioSetupView({
   health,
   agents,
   selectedAgent,
+  apiFetch,
   onSelectAgent,
   onCallStarted,
 }: TwilioSetupViewProps) {
@@ -48,7 +50,7 @@ export function TwilioSetupView({
     setCallFeedback(null);
     setCalling(true);
     try {
-      const res = await fetch('/api/twilio/call', {
+      const res = await apiFetch('/api/twilio/call', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ to: phoneNumber.trim(), agentId: selectedAgent.id }),
@@ -231,6 +233,26 @@ export function TwilioSetupView({
                 <dt className="font-mono text-[#0F172A]">TWILIO_PHONE_NUMBER</dt>
                 <dd className="font-mono text-[#0F172A] tabular-nums">
                   {health?.twilioPhoneNumber || 'Not set'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-2.5">
+                <dt className="text-[#0F172A]">Outbound Calling</dt>
+                <dd className={health?.outboundCallsEnabled ? 'font-medium text-[#15803D]' : 'text-[#526071]'}>
+                  {health?.outboundCallsEnabled ? 'Enabled (rate-limited)' : 'Disabled by default'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-2.5">
+                <dt className="text-[#0F172A]">Destination Allowlist</dt>
+                <dd className="text-[#0F172A] tabular-nums">
+                  {health?.destinationRestricted
+                    ? `${health?.allowlistCount ?? 0} approved numbers`
+                    : 'Unrestricted'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-2.5">
+                <dt className="text-[#0F172A]">Webhook Signatures</dt>
+                <dd className={health?.signatureVerificationEnforced ? 'font-medium text-[#15803D]' : 'text-[#526071]'}>
+                  {health?.signatureVerificationEnforced ? 'Enforced (fail-closed)' : 'Dev override'}
                 </dd>
               </div>
             </dl>

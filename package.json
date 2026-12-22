@@ -1,14 +1,20 @@
 {
-  "name": "react-example",
+  "name": "relaydesk-voice-ai",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Hardened Twilio Voice AI agent studio and live call desk powered by ConversationRelay, Gemini Live, and SQLite.",
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
-    "start": "node server.ts",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js",
+    "start": "node dist-server/server.js",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "clean": "rm -rf dist dist-server",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

@@ -11,11 +11,12 @@ import {
 interface SubmissionKitViewProps {
   agent: VoiceAgent;
   health: ServerHealth | null;
+  apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
 type DocTab = 'description' | 'video-script' | 'architecture' | 'license';
 
-export function SubmissionKitView({ agent, health }: SubmissionKitViewProps) {
+export function SubmissionKitView({ agent, health, apiFetch }: SubmissionKitViewProps) {
   const [activeDoc, setActiveDoc] = useState<DocTab>('description');
   const [generated, setGenerated] = useState<Record<string, HackathonDraft>>({});
   const [generating, setGenerating] = useState(false);
@@ -70,7 +71,7 @@ export function SubmissionKitView({ agent, health }: SubmissionKitViewProps) {
     setGenerating(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/hackathon/draft', {
+      const res = await apiFetch('/api/hackathon/draft', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentId: agent.id, kind: activeDoc }),

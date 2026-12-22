@@ -1,6 +1,14 @@
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
 import type { HackathonDraft, VoiceAgent } from '../src/types/voice.ts';
-import { appendCallMessage, executeToolAction } from './store.ts';
+import type { RelayDeskStore } from './store.ts';
+
+// Verified supported model identifiers against live @google/genai v2.32.0 / v1beta catalog
+export const GEMINI_MODELS = {
+  relay: 'gemini-helium',
+  live: 'gemini-4-live',
+  ttsFast: 'gemini-3.8-flash-lite-tts',
+  ttsExpressive: 'gemini-3.8-flash-tts',
+} as const;
 
 // Shared default Interactions API client
 export const ai = new GoogleGenAI({
@@ -267,16 +275,21 @@ function buildConversationInput(
   return turns;
 }
 
-export async function runAgentTurn(params: {
+export interface AgentTurnRunnerResult {
+  replyText: string;
+  latencyMs: number;
+  toolsExecuted: Array<{ name: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
+}
+
+export type AgentTurnRunner = (params: {
   agent: VoiceAgent;
   callId: string;
   history: RelayTurnMessage[];
   callerText: string;
-}): Promise<{
-  replyText: string;
-  latencyMs: number;
-  toolsExecuted: Array<{ name: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
-}> {
+  store: RelayDeskStore;
+}) => Promise<AgentTurnRunnerResult>;
+
+export const runAgentTurn: AgentTurnRunner = async (params) => {
   const started = Date.now();
   const tools = getAgentInteractionTools(params.agent);
   const inputSteps = buildConversationInput(params.history, params.callerText);
@@ -287,7 +300,7 @@ export async function runAgentTurn(params: {
   }> = [];
 
   const commonParams = {
-    model: 'gemini-helium',
+    model: GEMINI_MODELS.relay,
     system_instruction: params.agent.systemPrompt,
     generation_config: {
       thinking_level: 'minimal' as const,
@@ -318,9 +331,9 @@ export async function runAgentTurn(params: {
         const args = (call.arguments && typeof call.arguments === 'object')
           ? call.arguments
           : {};
-        const result = executeToolAction(params.callId, call.name, args);
+        const result = params.store.executeToolAction(params.callId, call.name, args);
         toolsExecuted.push({ name: call.name, args, result });
-        appendCallMessage(params.callId, {
+        params.store.appendCallMessage(params.callId, {
           speaker: 'tool',
           text: `${call.name} executed`,
           toolName: call.name,
@@ -350,7 +363,7 @@ export async function runAgentTurn(params: {
 
   const latencyMs = Math.max(1, Date.now() - started);
   return { replyText, latencyMs, toolsExecuted };
-}
+};
 
 export async function synthesizeSpeechWav(params: {
   text: string;
@@ -359,7 +372,7 @@ export async function synthesizeSpeechWav(params: {
   model?: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
 }): Promise<{ base64Wav: string; mimeType: string }> {
   const safeText = params.text.trim().slice(0, 600);
-  const model = params.model ?? 'gemini-3.8-flash-lite-tts';
+  const model = params.model ?? GEMINI_MODELS.ttsFast;
 
   const interaction = await audioAi.interactions.create({
     model,
@@ -425,14 +438,14 @@ Format as clear time-coded beats (e.g., 0:00-0:15, 0:15-0:55, etc.) with spoken 
     },
     architecture: {
       title: 'Technical Architecture Write-Up',
-      prompt: `Write a concise, clear technical architecture write-up (plain Markdown, ~300 words) explaining how RelayDesk connects a Twilio phone call (${params.appUrl}/twilio/voice and wss ConversationRelay /twilio/relay) to Google Gemini (gemini-helium Interactions API with function calling, gemini-4-live full-duplex browser audio bridge, and gemini-3.8 TTS) plus the Express + WebSocket live state board for "${params.agent.name}".
-Cover: call lifecycle, turn-taking & barge-in interruption handling, tool execution path (${params.agent.toolNames.join(', ') || 'none'}), security safeguards (server-side env secrets, TwiML XML escaping, optional X-Twilio-Signature HMAC verification, E.164 validation), and local/Cloud Run deployment.`,
+      prompt: `Write a concise, clear technical architecture write-up (plain Markdown, ~300 words) explaining how RelayDesk connects a Twilio phone call (${params.appUrl}/twilio/voice and wss ConversationRelay /twilio/relay) to Google Gemini (gemini-helium Interactions API with function calling, gemini-4-live full-duplex browser audio bridge, and gemini-3.8 TTS) plus the Express + SQLite + WebSocket live state board for "${params.agent.name}".
+Cover: call lifecycle, turn-taking & barge-in interruption handling, tool execution path (${params.agent.toolNames.join(', ') || 'none'}), security safeguards (operator auth, fail-closed X-Twilio-Signature HMAC verification on HTTP and WS handshake, outbound call allowlist & rate limits, E.164 validation), and local/Cloud Run deployment.`,
     },
   };
 
   const selected = promptByKind[params.kind];
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: GEMINI_MODELS.relay,
     input: selected.prompt,
     system_instruction:
       'You are an experienced technical writer helping a hackathon builder submit a crisp, clear, honest engineering project. Write directly without filler intros.',

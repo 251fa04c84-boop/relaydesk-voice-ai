@@ -31,6 +31,8 @@ interface LiveConsoleViewProps {
   reservations: HotelReservation[];
   lighthouseLogs: LighthouseLogEntry[];
   lighthouseState: LighthouseState;
+  apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
+  getWsTicket: (purpose: 'events' | 'live') => Promise<string | null>;
   onStartRelayCall: () => Promise<CallSession | null>;
   onEndCall: (callId: string) => Promise<void>;
   onUpdateTicketStatus: (id: string, status: DispatchTicket['status']) => Promise<void>;
@@ -61,6 +63,8 @@ export function LiveConsoleView({
   reservations,
   lighthouseLogs,
   lighthouseState,
+  apiFetch,
+  getWsTicket,
   onStartRelayCall,
   onEndCall,
   onUpdateTicketStatus,
@@ -157,8 +161,17 @@ export function LiveConsoleView({
       });
       micRef.current = mic;
 
+      const ticket = await getWsTicket('live');
+      if (!ticket) {
+        stopLiveMicSession();
+        setErrorMsg('Session expired. Sign in again to start a live microphone call.');
+        setLiveStatus('error');
+        return;
+      }
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/live?agentId=${encodeURIComponent(agent.id)}`);
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/live?agentId=${encodeURIComponent(agent.id)}&ticket=${encodeURIComponent(ticket)}`
+      );
       wsRef.current = ws;
 
       ws.onmessage = (event) => {
@@ -222,7 +235,7 @@ export function LiveConsoleView({
       const created = await onStartRelayCall();
       if (created && speakReplies) {
         try {
-          const ttsRes = await fetch('/api/tts', {
+          const ttsRes = await apiFetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -285,7 +298,7 @@ export function LiveConsoleView({
 
     setIsSendingTurn(true);
     try {
-      const response = await fetch('/api/relay/turn', {
+      const response = await apiFetch('/api/relay/turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

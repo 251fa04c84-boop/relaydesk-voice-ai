@@ -6,6 +6,7 @@ import { playBase64Wav } from '../lib/audio.ts';
 interface AgentsViewProps {
   agents: VoiceAgent[];
   selectedAgentId: string;
+  apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onSelectAgent: (id: string) => void;
   onOpenConsole: (id: string) => void;
   onSaveAgent: (id: string, patch: Partial<VoiceAgent>) => Promise<void>;
@@ -44,6 +45,7 @@ const TOOL_OPTIONS = [
 export function AgentsView({
   agents,
   selectedAgentId,
+  apiFetch,
   onSelectAgent,
   onOpenConsole,
   onSaveAgent,
@@ -91,7 +93,7 @@ export function AgentsView({
     setPreviewingId(target.id);
     setFeedback(null);
     try {
-      const res = await fetch('/api/tts', {
+      const res = await apiFetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

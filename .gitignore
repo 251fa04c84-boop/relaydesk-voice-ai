@@ -1,8 +1,11 @@
 node_modules/
 build/
 dist/
+dist-server/
+data/
 coverage/
 .DS_Store
 *.log
+*.sqlite*
 .env*
 !.env.example

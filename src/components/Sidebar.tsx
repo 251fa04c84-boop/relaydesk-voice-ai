@@ -17,6 +17,7 @@ interface SidebarProps {
   onSelectAgent: (id: string) => void;
   liveCallCount: number;
   callCount: number;
+  onLogout?: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Radio }> = [
@@ -35,6 +36,7 @@ export function Sidebar({
   onSelectAgent,
   liveCallCount,
   callCount,
+  onLogout,
 }: SidebarProps) {
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-[#E2E6EC] bg-white lg:h-screen lg:w-[252px] lg:sticky lg:top-0 lg:border-r lg:border-b-0">
@@ -126,11 +128,22 @@ export function Sidebar({
           </div>
         </div>
 
-        <div className="border-t border-[#E2E6EC] px-2 pt-4 text-xs leading-relaxed text-[#526071]">
-          <div>Twilio Voice AI Studio</div>
-          <div className="mt-1 font-mono text-[11px] tabular-nums">
-            Deadline · 26 Jan 2027
+        <div className="border-t border-[#E2E6EC] px-2 pt-4 text-xs leading-relaxed text-[#526071] space-y-2">
+          <div>
+            <div>Twilio Voice AI Studio</div>
+            <div className="mt-0.5 font-mono text-[11px] tabular-nums">
+              Deadline · 26 Jan 2027
+            </div>
           </div>
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              className="text-xs font-medium text-[#526071] hover:text-[#0F172A] underline underline-offset-2 transition-colors"
+            >
+              Sign out
+            </button>
+          )}
         </div>
       </div>
     </aside>

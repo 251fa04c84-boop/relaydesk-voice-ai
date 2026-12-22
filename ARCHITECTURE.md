@@ -1,6 +1,6 @@
 # RelayDesk Architecture
 
-RelayDesk pairs a single Express + WebSocket Node.js server (`server.ts`) with a React + Vite studio console so both real Twilio PSTN phone calls and browser microphone sessions share the same agent definitions, Gemini tool loop, and live state store.
+RelayDesk pairs a single Express + WebSocket Node.js server (`server.ts` → `server/app.ts`) with a React + Vite studio console and a durable SQLite database (`node:sqlite`, WAL mode) so both Twilio PSTN calls and browser microphone sessions share the same agent definitions, Gemini tool loop, and persistent state.
 
 ## System Overview
 
@@ -8,71 +8,50 @@ RelayDesk pairs a single Express + WebSocket Node.js server (`server.ts`) with a
 Caller Phone (PSTN) / Browser Mic
         │
         ▼
-Twilio Voice (ConversationRelay)       Browser Audio (16kHz / 24kHz PCM)
-  ├─ POST /twilio/voice (TwiML)          └─ WS /ws/live
-  ├─ WS   /twilio/relay                        │
-  ├─ WS   /twilio/media                        ▼
-  └─ POST /twilio/status                RelayDesk Server (server.ts)
-        │                                ├─ server/agents.ts  (Track 1 & Track 2 personas)
-        └───────────────────────────────►├─ server/gemini.ts  (Gemini Live, Helium, 3.8 TTS)
-                                         └─ server/store.ts   (Authoritative state + tools)
+Twilio Voice (ConversationRelay)       Browser Client (Bearer + WS Ticket)
+  ├─ POST /twilio/voice (HMAC check)     ├─ /api/* (requireAuth + rate limits)
+  ├─ WS   /twilio/relay (HMAC upgrade)   ├─ WS /ws/events (Origin + ticket)
+  ├─ WS   /twilio/media (HMAC upgrade)   └─ WS /ws/live   (Origin + ticket)
+  └─ POST /twilio/status (HMAC check)          │
+        │                                      ▼
+        └─────────────────────────────► RelayDesk Server (server/app.ts)
+                                         ├─ server/auth.ts     (scrypt, sessions, WS tickets)
+                                         ├─ server/security.ts (HMAC, origin, E.164, limits)
+                                         ├─ server/gemini.ts   (Gemini Live, Helium, 3.8 TTS)
+                                         └─ server/store.ts    (SQLite WAL persistence + tools)
                                                │
-                                               ▼ (WS /ws/events)
-                                        Live Operator Console
-                                        (Transcripts, Tickets, Reservations, Station Log)
+                                               ▼
+                                        data/relaydesk.sqlite
 ```
 
-## Call Lifecycle
+## Durable Storage (`server/db.ts`)
 
-### 1. Inbound & Outbound Twilio Phone Calls (ConversationRelay)
-1. A caller dials the configured Twilio number, or a tester triggers `POST /api/twilio/call` with an E.164 phone number.
-2. Twilio sends `POST /twilio/voice?agentId=<id>`.
-3. When `TWILIO_AUTH_TOKEN` is set, the server validates `X-Twilio-Signature` using HMAC-SHA1 and constant-time comparison (`crypto.timingSafeEqual`).
-4. The server responds with XML-escaped TwiML containing `<Connect><ConversationRelay url="wss://<host>/twilio/relay?agentId=<id>" interruptible="true" dtmfDetection="true" /></Connect>`.
-5. Twilio opens `WS /twilio/relay` and handles speech-to-text, text-to-speech, and turn-taking.
-6. On each `prompt` frame, `server/gemini.ts` invokes `gemini-helium` via `@google/genai` Interactions API (`thinking_level: "minimal"`, `store: false`) with custom tool declarations.
-7. Any `function_call` steps execute against `server/store.ts`, persist live records (dispatch tickets, hotel reservations, or lighthouse logbook entries), broadcast deltas to connected dashboards over `WS /ws/events`, and return `function_result` steps to complete the spoken reply.
-8. When the caller barges in (`interrupt` frame), the server suppresses in-flight output for the interrupted turn.
+Uses Node.js built-in `node:sqlite` (`DatabaseSync`) with `PRAGMA foreign_keys = ON`, `journal_mode = WAL`, and `synchronous = FULL`:
+- `agents` — Built-in Track 1/2 agents (seeded idempotently without overwriting edits) and custom agents.
+- `calls` & `messages` — Call metadata, masked caller numbers, measured turn latencies, and ordered transcripts (`ON DELETE CASCADE`).
+- `tickets`, `reservations`, `lighthouse_logs` — Action records created by Gemini function calling.
+- `meta` — Lighthouse station state and one-time `scrypt` operator password hash (when `OPERATOR_PASSWORD` env var is unset).
+- `sessions` — SHA-256 hashed bearer tokens with expiration timestamps.
 
-### 2. Full-Duplex Browser Voice Bridge (`WS /ws/live`)
-- Captures 16 kHz mono PCM microphone audio in the browser (`src/lib/audio.ts`) and streams base64 frames over `WS /ws/live` to `gemini-4-live` (`v1beta`).
-- Plays returned 24 kHz PCM chunks through a gapless `AudioContext` scheduler with instant queue clearing on server `interrupted` signals.
-- Streams input/output transcripts and executes the same server-side tool functions as Twilio phone calls.
+## Security Boundaries
 
-### 3. Relay Turn Simulator (`POST /api/relay/turn` & `POST /api/tts`)
-- Mirrors the ConversationRelay turn loop over HTTP for testing without a phone or microphone.
-- Optionally synthesizes spoken replies using `gemini-3.8-flash-lite-tts` (Track 1) or `gemini-3.8-flash-tts` (Track 2 NPCs), returning 24 kHz WAV audio.
+1. **Operator Authentication (`server/auth.ts`)**:
+   - `OPERATOR_PASSWORD` takes precedence whenever set.
+   - Otherwise, first-run `POST /api/auth/setup` atomically claims a `scrypt`-hashed password (min 10 chars) and permanently locks afterward (`409`).
+   - Browser sessions use opaque 32-byte Bearer tokens kept strictly in React memory (no `localStorage`).
+   - WebSockets (`/ws/events`, `/ws/live`) require both valid `Origin` checks and single-use 30-second tickets issued via `POST /api/auth/ws-ticket`.
+2. **Twilio Fail-Closed Verification (`server/security.ts`)**:
+   - `POST /twilio/voice`, `POST /twilio/status`, `WS /twilio/relay`, and `WS /twilio/media` verify `X-Twilio-Signature` using HMAC-SHA1 and `crypto.timingSafeEqual`.
+   - When `NODE_ENV=production` or `TWILIO_ENFORCE_SIGNATURE=true`, missing `TWILIO_AUTH_TOKEN` fails closed with HTTP `503`.
+   - WebSocket upgrades validate signatures before calling `handleUpgrade`.
+3. **Outbound Call Billing & Abuse Protection**:
+   - `POST /api/twilio/call` requires operator auth, `ENABLE_OUTBOUND_CALLS=true`, strict E.164 format, `TWILIO_ALLOWED_DESTINATIONS` membership (unless `TWILIO_ALLOW_ANY_DESTINATION=true`), 60-second duplicate cooldown, and per-hour/global-daily caps.
+4. **WebSocket Resource Limits**:
+   - Strict `maxPayload` per socket (16 KB events, 64 KB relay, 128 KB media, 256 KB live audio), global and per-IP connection caps, concurrent `/ws/live` session cap, and 30-second ping/pong heartbeats.
+5. **Interruption Handling**:
+   - `WS /twilio/relay` tracks an incrementing `currentTurnToken`; receiving an `interrupt` frame advances the token so in-flight model responses from the superseded turn are suppressed cleanly.
 
-## Repository Structure
+## Production Build & Start
 
-```text
-├── server.ts                 # Express HTTP + WebSocket server (Twilio + Gemini Live + Vite)
-├── server/
-│   ├── agents.ts             # Built-in Track 1 and Track 2 voice agents & voices
-│   ├── gemini.ts             # @google/genai clients, tool schemas, TTS, and draft generator
-│   └── store.ts              # Server-authoritative state store and WS event broadcaster
-├── src/
-│   ├── App.tsx               # Shell, WebSocket sync, and view routing
-│   ├── components/
-│   │   ├── Sidebar.tsx
-│   │   ├── LiveConsoleView.tsx
-│   │   ├── AgentsView.tsx
-│   │   ├── CallLogsView.tsx
-│   │   ├── TwilioSetupView.tsx
-│   │   └── SubmissionKitView.tsx
-│   ├── lib/
-│   │   ├── audio.ts          # 16kHz PCM capture, 24kHz gapless playback, WAV preview
-│   │   └── submissionTemplates.ts
-│   └── types/voice.ts        # Shared TypeScript interfaces
-├── .env.example              # Documented environment variable placeholders
-├── ARCHITECTURE.md           # This document
-├── LICENSE                   # MIT License
-└── README.md                 # Project overview & setup guide
-```
-
-## Security Safeguards
-
-- **Server-only secrets:** `GEMINI_API_KEY`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_PHONE_NUMBER` are accessed strictly via `process.env` on the server and never sent to the browser.
-- **TwiML & input validation:** All dynamic TwiML values are XML-escaped, outbound call destinations must match E.164 format, and API inputs enforce strict type and length checks.
-- **Twilio signature verification:** Incoming `/twilio/voice` and `/twilio/status` webhooks verify `X-Twilio-Signature` whenever `TWILIO_AUTH_TOKEN` is configured.
-- **Safe rendering:** Call transcripts and tool results render through React text bindings with no raw HTML injection.
+- `npm run build` compiles the Vite client into `dist/` and bundles `server.ts` into `dist-server/server.js` using `esbuild`.
+- `npm start` runs `node dist-server/server.js` directly on Node.js `>=22.5.0`.

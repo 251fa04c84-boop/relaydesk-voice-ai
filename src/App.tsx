@@ -9,6 +9,7 @@ import type {
   ServerHealth,
   VoiceAgent,
 } from './types/voice.ts';
+import { AuthGate } from './components/AuthGate.tsx';
 import { Sidebar, type NavTab } from './components/Sidebar.tsx';
 import { LiveConsoleView } from './components/LiveConsoleView.tsx';
 import { AgentsView } from './components/AgentsView.tsx';
@@ -40,6 +41,11 @@ const EMPTY_SNAPSHOT: AppStateSnapshot = {
 };
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [usesEnvPassword, setUsesEnvPassword] = useState(false);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<NavTab>('console');
   const [snapshot, setSnapshot] = useState<AppStateSnapshot>(EMPTY_SNAPSHOT);
   const [health, setHealth] = useState<ServerHealth | null>(null);
@@ -51,6 +57,73 @@ export default function App() {
   const [endTriggerCount, setEndTriggerCount] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = authToken;
+
+  // Check operator auth status on boot (bearer token stays strictly in React memory)
+  useEffect(() => {
+    let cancelled = false;
+    const checkStatus = async () => {
+      try {
+        const res = await fetch('/api/auth/status');
+        if (!res.ok) throw new Error('Auth status check failed.');
+        const data = (await res.json()) as {
+          setupRequired: boolean;
+          usesEnvPassword: boolean;
+          authenticated: boolean;
+        };
+        if (!cancelled) {
+          setSetupRequired(Boolean(data.setupRequired));
+          setUsesEnvPassword(Boolean(data.usesEnvPassword));
+          setAuthReady(true);
+        }
+      } catch {
+        if (!cancelled) {
+          setLoadError('Unable to reach the RelayDesk server. Please refresh the page.');
+          setAuthReady(true);
+          setLoading(false);
+        }
+      }
+    };
+    void checkStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const apiFetch = useCallback(async (input: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (tokenRef.current) {
+      headers.set('Authorization', `Bearer ${tokenRef.current}`);
+    }
+    const res = await fetch(input, { ...init, headers });
+    if (res.status === 401 && tokenRef.current) {
+      setAuthToken(null);
+      setSnapshot(EMPTY_SNAPSHOT);
+      setHealth(null);
+      setActiveCallId(null);
+    }
+    return res;
+  }, []);
+
+  const getWsTicket = useCallback(
+    async (purpose: 'events' | 'live'): Promise<string | null> => {
+      if (!tokenRef.current) return null;
+      try {
+        const res = await apiFetch('/api/auth/ws-ticket', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ purpose }),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { ticket?: string };
+        return typeof data.ticket === 'string' ? data.ticket : null;
+      } catch {
+        return null;
+      }
+    },
+    [apiFetch]
+  );
 
   const applyEvent = useCallback((event: ServerEvent) => {
     setSnapshot((prev) => {
@@ -131,22 +204,31 @@ export default function App() {
     });
   }, []);
 
+  // Load workspace state and connect ticket-authenticated WebSocket once signed in
   useEffect(() => {
+    if (!authToken) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      return;
+    }
+
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    setLoading(true);
+    setLoadError(null);
 
     const loadInitial = async () => {
       try {
-        const [stateRes, healthRes] = await Promise.all([
-          fetch('/api/state'),
-          fetch('/api/health'),
+        const [stateRes, configRes] = await Promise.all([
+          apiFetch('/api/state'),
+          apiFetch('/api/config'),
         ]);
         if (!stateRes.ok) throw new Error('Failed to load workspace state.');
         const stateData = (await stateRes.json()) as AppStateSnapshot;
-        const healthData = healthRes.ok ? ((await healthRes.json()) as ServerHealth) : null;
+        const configData = configRes.ok ? ((await configRes.json()) as ServerHealth) : null;
         if (!cancelled) {
           setSnapshot(stateData);
-          setHealth(healthData);
+          setHealth(configData);
           setLoading(false);
         }
       } catch {
@@ -157,10 +239,15 @@ export default function App() {
       }
     };
 
-    const connectEventsSocket = () => {
-      if (cancelled) return;
+    const connectEventsSocket = async () => {
+      if (cancelled || !tokenRef.current) return;
+      const ticket = await getWsTicket('events');
+      if (cancelled || !ticket) return;
+
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/events?ticket=${encodeURIComponent(ticket)}`
+      );
       wsRef.current = ws;
 
       ws.onmessage = (msg) => {
@@ -173,21 +260,40 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (!cancelled) {
-          reconnectTimer = window.setTimeout(connectEventsSocket, 2500);
+        if (!cancelled && tokenRef.current) {
+          reconnectTimer = window.setTimeout(() => void connectEventsSocket(), 2500);
         }
       };
     };
 
     void loadInitial();
-    connectEventsSocket();
+    void connectEventsSocket();
 
     return () => {
       cancelled = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [applyEvent]);
+  }, [authToken, apiFetch, applyEvent, getWsTicket]);
+
+  const handleAuthenticated = (token: string) => {
+    setSetupRequired(false);
+    setAuthToken(token);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session regardless
+    }
+    wsRef.current?.close();
+    wsRef.current = null;
+    setAuthToken(null);
+    setSnapshot(EMPTY_SNAPSHOT);
+    setHealth(null);
+    setActiveCallId(null);
+  };
 
   const selectedAgent = useMemo(
     () => snapshot.agents.find((a) => a.id === selectedAgentId) ?? snapshot.agents[0] ?? null,
@@ -217,7 +323,7 @@ export default function App() {
 
   const handleStartRelayCall = async (): Promise<CallSession | null> => {
     if (!selectedAgent) return null;
-    const res = await fetch('/api/calls', {
+    const res = await apiFetch('/api/calls', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ agentId: selectedAgent.id, source: 'relay-sim', includeGreeting: true }),
@@ -229,11 +335,11 @@ export default function App() {
   };
 
   const handleEndCall = async (callId: string) => {
-    await fetch(`/api/calls/${encodeURIComponent(callId)}/end`, { method: 'POST' });
+    await apiFetch(`/api/calls/${encodeURIComponent(callId)}/end`, { method: 'POST' });
   };
 
   const handleSaveAgent = async (id: string, patch: Partial<VoiceAgent>) => {
-    const res = await fetch(`/api/agents/${encodeURIComponent(id)}`, {
+    const res = await apiFetch(`/api/agents/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -251,7 +357,7 @@ export default function App() {
     twilioVoice: string;
     toolNames: string[];
   }): Promise<VoiceAgent | null> => {
-    const res = await fetch('/api/agents', {
+    const res = await apiFetch('/api/agents', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -261,14 +367,14 @@ export default function App() {
   };
 
   const handleDeleteAgent = async (id: string) => {
-    const res = await fetch(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (res.ok && selectedAgentId === id) {
       setSelectedAgentId('harborline-dispatch');
     }
   };
 
   const handleUpdateTicketStatus = async (id: string, status: DispatchTicket['status']) => {
-    await fetch(`/api/actions/ticket/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/actions/ticket/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
@@ -276,7 +382,7 @@ export default function App() {
   };
 
   const handleToggleFoghorn = async (active: boolean) => {
-    await fetch('/api/actions/foghorn', {
+    await apiFetch('/api/actions/foghorn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ active }),
@@ -284,8 +390,26 @@ export default function App() {
   };
 
   const handleDeleteAction = async (kind: 'ticket' | 'reservation' | 'log', id: string) => {
-    await fetch(`/api/actions/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/actions/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
   };
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F6F7F9] text-sm text-[#526071]">
+        Loading RelayDesk…
+      </div>
+    );
+  }
+
+  if (!authToken) {
+    return (
+      <AuthGate
+        setupRequired={setupRequired}
+        usesEnvPassword={usesEnvPassword}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   const isSelectedCallLive = Boolean(activeCall && activeCall.status === 'active');
 
@@ -299,6 +423,7 @@ export default function App() {
         onSelectAgent={handleSelectAgent}
         liveCallCount={liveCallCount}
         callCount={snapshot.calls.length}
+        onLogout={() => void handleLogout()}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -351,6 +476,8 @@ export default function App() {
                     reservations={snapshot.reservations}
                     lighthouseLogs={snapshot.lighthouseLogs}
                     lighthouseState={snapshot.lighthouseState}
+                    apiFetch={apiFetch}
+                    getWsTicket={getWsTicket}
                     onStartRelayCall={handleStartRelayCall}
                     onEndCall={handleEndCall}
                     onUpdateTicketStatus={handleUpdateTicketStatus}
@@ -365,6 +492,7 @@ export default function App() {
                   <AgentsView
                     agents={snapshot.agents}
                     selectedAgentId={selectedAgent.id}
+                    apiFetch={apiFetch}
                     onSelectAgent={handleSelectAgent}
                     onOpenConsole={(id) => {
                       handleSelectAgent(id);
@@ -386,6 +514,7 @@ export default function App() {
                     health={health}
                     agents={snapshot.agents}
                     selectedAgent={selectedAgent}
+                    apiFetch={apiFetch}
                     onSelectAgent={handleSelectAgent}
                     onCallStarted={(callId) => {
                       setActiveCallId(callId);
@@ -394,7 +523,11 @@ export default function App() {
                   />
                 )}
                 {activeTab === 'submission' && (
-                  <SubmissionKitView agent={selectedAgent} health={health} />
+                  <SubmissionKitView
+                    agent={selectedAgent}
+                    health={health}
+                    apiFetch={apiFetch}
+                  />
                 )}
               </>
             ) : null}
