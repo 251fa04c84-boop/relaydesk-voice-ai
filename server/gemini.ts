@@ -10,25 +10,42 @@ export const GEMINI_MODELS = {
   ttsExpressive: 'gemini-3.8-flash-tts',
 } as const;
 
-// Shared default Interactions API client
-export const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function requireGeminiApiKey(): string {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') {
+    throw new Error('Gemini API key is not configured. Use Relay Turn simulation or configure a server-side key.');
+  }
+  return key;
+}
 
-// Dedicated v1beta client for TTS and audio transcription models
-export const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+let aiClient: GoogleGenAI | undefined;
+let audioClient: GoogleGenAI | undefined;
+let liveClient: GoogleGenAI | undefined;
 
-// Dedicated v1beta client for Gemini Live API WebSocket sessions
-export const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+export function getGeminiAi(): GoogleGenAI {
+  return (aiClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export function getGeminiAudioAi(): GoogleGenAI {
+  return (audioClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export function getGeminiLiveAi(): GoogleGenAI {
+  return (liveClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export type LiveSessionConnectParams = Parameters<GoogleGenAI['live']['connect']>[0];
 
 export interface RelayTurnMessage {
   speaker: 'caller' | 'agent';
@@ -310,7 +327,7 @@ export const runAgentTurn: AgentTurnRunner = async (params) => {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let currentInteraction: any = await ai.interactions.create({
+  let currentInteraction: any = await getGeminiAi().interactions.create({
     ...commonParams,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     input: inputSteps as any,
@@ -350,7 +367,7 @@ export const runAgentTurn: AgentTurnRunner = async (params) => {
     );
 
     rollingSteps = [...rollingSteps, ...steps, ...resultSteps];
-    currentInteraction = await ai.interactions.create({
+    currentInteraction = await getGeminiAi().interactions.create({
       ...commonParams,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       input: rollingSteps as any,
@@ -374,7 +391,7 @@ export async function synthesizeSpeechWav(params: {
   const safeText = params.text.trim().slice(0, 600);
   const model = params.model ?? GEMINI_MODELS.ttsFast;
 
-  const interaction = await audioAi.interactions.create({
+  const interaction = await getGeminiAudioAi().interactions.create({
     model,
     input: [
       {
@@ -444,7 +461,7 @@ Cover: call lifecycle, turn-taking & barge-in interruption handling, tool execut
   };
 
   const selected = promptByKind[params.kind];
-  const interaction = await ai.interactions.create({
+  const interaction = await getGeminiAi().interactions.create({
     model: GEMINI_MODELS.relay,
     input: selected.prompt,
     system_instruction:
