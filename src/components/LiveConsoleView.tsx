@@ -75,7 +75,8 @@ export function LiveConsoleView({
   startTriggerCount,
   endTriggerCount,
 }: LiveConsoleViewProps) {
-  const [mode, setMode] = useState<ConsoleMode>('live-mic');
+  const [mode, setMode] = useState<ConsoleMode>('relay-turn');
+  const [turnProvider, setTurnProvider] = useState<'simulation' | 'gemini' | 'custom' | null>(null);
   const [liveStatus, setLiveStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -433,11 +434,13 @@ export function LiveConsoleView({
         callId?: string;
         error?: string;
         audio?: { base64Wav: string } | null;
+        provider?: 'simulation' | 'gemini' | 'custom';
       };
       if (!response.ok) {
         setErrorMsg(data.error || 'Could not process voice turn.');
         return;
       }
+      if (data.provider) setTurnProvider(data.provider);
       if (data.callId) {
         onRegisterLiveCallId(data.callId);
       }
@@ -599,6 +602,11 @@ export function LiveConsoleView({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                {mode === 'relay-turn' && (
+                  <span className="text-[11px] text-slate-400" aria-live="polite">
+                    {turnProvider ? `Execution: ${turnProvider === 'simulation' ? 'Deterministic simulation' : turnProvider === 'gemini' ? 'Gemini' : 'Custom provider'}` : 'Provider selected by server'}
+                  </span>
+                )}
                 {mode === 'live-mic' && liveStatus === 'connected' && (
                   <>
                     <button
