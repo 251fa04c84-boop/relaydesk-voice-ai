@@ -399,9 +399,12 @@ export class RelayDeskStore {
 
   endCallSession(callId: string, status: 'completed' | 'failed' = 'completed'): CallSession | null {
     const existing = this.db
-      .prepare('SELECT started_at FROM calls WHERE id = ?')
-      .get(callId) as { started_at: string } | undefined;
+      .prepare('SELECT started_at, status FROM calls WHERE id = ?')
+      .get(callId) as { started_at: string; status: string } | undefined;
     if (!existing) return null;
+    if (existing.status !== 'active') {
+      return this.getCallSession(callId) ?? null;
+    }
 
     const endedAt = nowIso();
     const durationSec = Math.max(
@@ -410,7 +413,7 @@ export class RelayDeskStore {
     );
 
     this.db
-      .prepare('UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ?')
+      .prepare("UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ? AND status = 'active'")
       .run(status, endedAt, durationSec, callId);
 
     const updated = this.getCallSession(callId)!;

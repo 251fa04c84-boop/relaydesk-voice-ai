@@ -56,6 +56,18 @@ const ALLOWED_TOOL_NAMES = new Set([
   'updateSeaCondition',
 ]);
 
+export interface LiveSessionLike {
+  sendRealtimeInput: (input: { audio?: { data: string; mimeType: string }; text?: string }) => void;
+  sendToolResponse: (response: {
+    functionResponses: Array<{ id?: string; name?: string; response: Record<string, unknown> }>;
+  }) => void;
+  close: () => void;
+}
+
+export type LiveSessionConnector = (
+  params: Parameters<typeof liveAi.live.connect>[0]
+) => Promise<LiveSessionLike>;
+
 export interface RelayDeskServerOptions {
   dbPath?: string;
   nodeEnv?: string;
@@ -72,6 +84,7 @@ export interface RelayDeskServerOptions {
   appUrl?: string;
   mountViteDev?: boolean;
   agentTurnRunner?: AgentTurnRunner;
+  liveSessionConnector?: LiveSessionConnector;
   fetchImpl?: typeof fetch;
   outboundPerHourLimit?: number;
   outboundGlobalDailyLimit?: number;
@@ -80,13 +93,31 @@ export interface RelayDeskServerOptions {
   maxLiveWsConcurrent?: number;
 }
 
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function isValidPcm16Base64(data: unknown): data is string {
+  if (typeof data !== 'string') return false;
+  if (data.length === 0 || data.length > 200_000) return false;
+  if (data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) return false;
+  const decoded = Buffer.from(data, 'base64');
+  // 16-bit PCM requires at least 1 sample and an even number of bytes
+  return decoded.length >= 2 && decoded.length % 2 === 0;
+}
+
 function extractGeminiErrorMessage(err: unknown): string {
-  if (err && typeof err === 'object' && 'message' in err && typeof err.message === 'string') {
-    const raw = err.message;
-    if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED')) {
+  const raw =
+    typeof err === 'string'
+      ? err
+      : err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
+        ? err.message
+        : err && typeof err === 'object' && 'reason' in err && typeof err.reason === 'string'
+          ? err.reason
+          : '';
+  if (raw) {
+    if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('401') || raw.includes('403')) {
       return 'Gemini API key issue. Check the attached key in Settings > Secrets.';
     }
-    if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429') || raw.toLowerCase().includes('quota')) {
       return 'Rate limit or quota reached for this Gemini model.';
     }
     return 'Upstream Gemini request failed.';
@@ -135,6 +166,8 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   const maxLiveWsConcurrent = options.maxLiveWsConcurrent ?? 5;
 
   const turnRunner = options.agentTurnRunner ?? runAgentTurn;
+  const connectLiveSession: LiveSessionConnector =
+    options.liveSessionConnector ?? ((params) => liveAi.live.connect(params));
   const fetchFn = options.fetchImpl ?? fetch;
 
   const isTwilioConfigured = () =>
@@ -1080,19 +1113,22 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
       }
     };
 
-    safeSend({ type: 'session', callId: sessionRecord.id, agentName: agent.name });
-
-    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let liveSession: LiveSessionLike | null = null;
+    let clientClosed = false;
+    let cleanedUp = false;
     let inputBuffer = '';
     let outputBuffer = '';
     let turnStartedAt = 0;
+    let turnGeneration = 1;
+    let suppressUpstreamOutput = false;
+    let invalidAudioWarnings = 0;
 
-    const flushTranscripts = () => {
+    const flushTranscripts = (includeOutput = true) => {
       if (inputBuffer.trim()) {
         store.appendCallMessage(sessionRecord.id, { speaker: 'caller', text: inputBuffer.trim() });
         inputBuffer = '';
       }
-      if (outputBuffer.trim()) {
+      if (includeOutput && outputBuffer.trim()) {
         const latencyMs = turnStartedAt > 0 ? Math.max(1, Date.now() - turnStartedAt) : undefined;
         store.appendCallMessage(sessionRecord.id, {
           speaker: 'agent',
@@ -1101,13 +1137,125 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
         });
         outputBuffer = '';
         turnStartedAt = 0;
+      } else if (!includeOutput) {
+        outputBuffer = '';
+        turnStartedAt = 0;
       }
     };
+
+    const closeUpstream = () => {
+      const active = liveSession;
+      liveSession = null;
+      if (!active) return;
+      try {
+        active.close();
+      } catch {
+        // Already closed
+      }
+    };
+
+    const teardown = (status: 'completed' | 'failed') => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      flushTranscripts(true);
+      closeUpstream();
+      store.endCallSession(sessionRecord.id, status);
+    };
+
+    const sendInterruptSignal = (recordToolEvent: boolean, suppressTrailing = false) => {
+      turnGeneration += 1;
+      if (suppressTrailing) {
+        suppressUpstreamOutput = true;
+      }
+      flushTranscripts(true);
+      if (recordToolEvent) {
+        store.appendCallMessage(sessionRecord.id, {
+          speaker: 'tool',
+          text: 'Caller interrupted current turn',
+          toolName: 'interrupt',
+          toolResult: { interrupted: true },
+        });
+      }
+      safeSend({ type: 'interrupted', generation: turnGeneration });
+    };
+
+    clientWs.on('close', () => {
+      clientClosed = true;
+      teardown('completed');
+    });
+
+    clientWs.on('error', () => {
+      clientClosed = true;
+      teardown('failed');
+    });
+
+    clientWs.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      } catch {
+        safeSend({ type: 'error', code: 'invalid_message', message: 'Malformed live message payload.' });
+        return;
+      }
+      if (typeof msg.type !== 'string') {
+        safeSend({ type: 'error', code: 'invalid_message', message: 'Missing live message type.' });
+        return;
+      }
+      if (!liveSession) return;
+
+      if (msg.type === 'audio') {
+        if (!isValidPcm16Base64(msg.data)) {
+          if (invalidAudioWarnings < 5) {
+            invalidAudioWarnings += 1;
+            safeSend({
+              type: 'error',
+              code: 'invalid_audio',
+              message: 'Invalid PCM16 audio chunk ignored.',
+            });
+          }
+          return;
+        }
+        try {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } catch (err) {
+          safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
+          teardown('failed');
+          clientWs.close(1011, 'Upstream send failed');
+        }
+      } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+        const cleanText = msg.text.trim().slice(0, 600);
+        // Advance generation and allow the upcoming reply to stream cleanly
+        turnGeneration += 1;
+        suppressUpstreamOutput = false;
+        flushTranscripts(true);
+        safeSend({ type: 'interrupted', generation: turnGeneration });
+        turnStartedAt = Date.now();
+        try {
+          liveSession.sendRealtimeInput({ text: cleanText });
+        } catch (err) {
+          safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
+          teardown('failed');
+          clientWs.close(1011, 'Upstream send failed');
+        }
+      } else if (msg.type === 'interrupt') {
+        sendInterruptSignal(true, true);
+      } else {
+        safeSend({
+          type: 'error',
+          code: 'invalid_message',
+          message: 'Unsupported live message type.',
+        });
+      }
+    });
+
+    safeSend({ type: 'session', callId: sessionRecord.id, agentName: agent.name, generation: turnGeneration });
 
     try {
       const functionDeclarations = getAgentLiveFunctionDeclarations(agent);
 
-      liveSession = await liveAi.live.connect({
+      const connected = await connectLiveSession({
         model: GEMINI_MODELS.live,
         config: {
           responseModalities: [Modality.AUDIO],
@@ -1123,104 +1271,127 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
         },
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
+            if (clientClosed || cleanedUp) return;
             const content = message.serverContent;
-            if (content?.inputTranscription?.text) {
-              inputBuffer += content.inputTranscription.text;
-              safeSend({ type: 'inputTranscript', text: inputBuffer });
-              turnStartedAt = Date.now();
+            if (content?.interrupted) {
+              suppressUpstreamOutput = false;
+              sendInterruptSignal(true, false);
+              return;
             }
-            if (content?.outputTranscription?.text) {
+            if (content?.inputTranscription?.text) {
+              suppressUpstreamOutput = false;
+              inputBuffer += content.inputTranscription.text;
+              safeSend({ type: 'inputTranscript', text: inputBuffer, generation: turnGeneration });
+              if (!turnStartedAt) turnStartedAt = Date.now();
+            }
+            if (content?.outputTranscription?.text && !suppressUpstreamOutput) {
               if (inputBuffer.trim()) {
                 store.appendCallMessage(sessionRecord.id, { speaker: 'caller', text: inputBuffer.trim() });
                 inputBuffer = '';
               }
               outputBuffer += content.outputTranscription.text;
-              safeSend({ type: 'outputTranscript', text: outputBuffer });
+              safeSend({ type: 'outputTranscript', text: outputBuffer, generation: turnGeneration });
             }
-            for (const part of content?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                safeSend({ type: 'audio', data: part.inlineData.data });
+            if (!suppressUpstreamOutput) {
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  safeSend({ type: 'audio', data: part.inlineData.data, generation: turnGeneration });
+                }
               }
             }
-            if (content?.interrupted) {
-              safeSend({ type: 'interrupted' });
-              flushTranscripts();
-            }
             if (content?.turnComplete) {
-              flushTranscripts();
-              safeSend({ type: 'turnComplete' });
+              const wasSuppressed = suppressUpstreamOutput;
+              suppressUpstreamOutput = false;
+              flushTranscripts(!wasSuppressed);
+              turnGeneration += 1;
+              safeSend({ type: 'turnComplete', generation: turnGeneration });
             }
             for (const call of message.toolCall?.functionCalls ?? []) {
-              const args = (call.args && typeof call.args === 'object')
-                ? (call.args as Record<string, unknown>)
-                : {};
-              const result = store.executeToolAction(sessionRecord.id, call.name || '', args);
+              const args =
+                call.args && typeof call.args === 'object'
+                  ? (call.args as Record<string, unknown>)
+                  : {};
+              let result: Record<string, unknown>;
+              try {
+                result = store.executeToolAction(sessionRecord.id, call.name || '', args);
+              } catch {
+                result = { ok: false, error: 'Tool execution failed.' };
+              }
               store.appendCallMessage(sessionRecord.id, {
                 speaker: 'tool',
-                text: `${call.name} executed`,
+                text: `${call.name || 'tool'} executed`,
                 toolName: call.name,
                 toolArgs: args,
                 toolResult: result,
               });
               safeSend({ type: 'tool', name: call.name, args, result });
-              liveSession?.sendToolResponse({
-                functionResponses: [
-                  {
-                    id: call.id,
-                    name: call.name,
-                    response: result,
-                  },
-                ],
-              });
+              try {
+                liveSession?.sendToolResponse({
+                  functionResponses: [
+                    {
+                      id: call.id,
+                      name: call.name,
+                      response: result,
+                    },
+                  ],
+                });
+              } catch {
+                // Ignore if upstream session closed mid-response
+              }
             }
           },
-          onerror: () => {
-            safeSend({ type: 'error', message: 'Live voice session encountered an error.' });
+          onerror: (err: unknown) => {
+            if (clientClosed || cleanedUp) return;
+            safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
+            teardown('failed');
+            clientWs.close(1011, 'Gemini live error');
           },
-          onclose: () => {
-            flushTranscripts();
-            store.endCallSession(sessionRecord.id, 'completed');
+          onclose: (event?: unknown) => {
+            if (clientClosed || cleanedUp) return;
+            const code =
+              event && typeof event === 'object' && 'code' in event && typeof event.code === 'number'
+                ? event.code
+                : 1000;
+            const abnormal = code !== 1000 && code !== 1001;
+            if (abnormal) {
+              safeSend({ type: 'error', message: extractGeminiErrorMessage(event) });
+              teardown('failed');
+              clientWs.close(1011, 'Upstream closed abnormally');
+            } else {
+              safeSend({ type: 'closed' });
+              teardown('completed');
+              clientWs.close(1000, 'Session ended');
+            }
           },
         },
       });
 
-      safeSend({ type: 'ready' });
-      liveSession.sendRealtimeInput({
-        text: 'The phone call just connected. Deliver your opening greeting now.',
-      });
-    } catch (err) {
-      safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
-      store.endCallSession(sessionRecord.id, 'failed');
-      clientWs.close();
-      return;
-    }
-
-    clientWs.on('message', (raw) => {
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
-      } catch {
+      // If client disconnected while connect() was pending, close immediately to prevent leaks
+      if (clientClosed || cleanedUp) {
+        try {
+          connected.close();
+        } catch {
+          // Already closed
+        }
         return;
       }
-      if (!liveSession) return;
-      if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length <= 200_000) {
-        liveSession.sendRealtimeInput({
-          audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
-        });
-      } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
-        liveSession.sendRealtimeInput({ text: msg.text.trim().slice(0, 600) });
-      }
-    });
 
-    clientWs.on('close', () => {
-      flushTranscripts();
+      liveSession = connected;
+      safeSend({ type: 'ready', generation: turnGeneration });
       try {
-        liveSession?.close();
-      } catch {
-        // Already closed
+        liveSession.sendRealtimeInput({
+          text: 'The phone call just connected. Deliver your opening greeting now.',
+        });
+      } catch (err) {
+        safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
+        teardown('failed');
+        clientWs.close(1011, 'Greeting dispatch failed');
       }
-      store.endCallSession(sessionRecord.id, 'completed');
-    });
+    } catch (err) {
+      safeSend({ type: 'error', message: extractGeminiErrorMessage(err) });
+      teardown('failed');
+      clientWs.close(1011, 'Live connection failed');
+    }
   });
 
   // ── Vite Dev Middleware or Static Production Build ─────────────────────────

@@ -6,6 +6,7 @@ import {
   Phone,
   PhoneOff,
   Send,
+  Square,
   Trash2,
   Volume2,
   VolumeX,
@@ -91,10 +92,14 @@ export function LiveConsoleView({
   const micRef = useRef<{ stop: () => void } | null>(null);
   const playerRef = useRef<GaplessPcmPlayer | null>(null);
   const mutedRef = useRef(false);
+  const startingRef = useRef(false);
+  const sessionAttemptRef = useRef(0);
+  const activeGenerationRef = useRef(1);
   const activeWavRef = useRef<HTMLAudioElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const prevStartTrigger = useRef(startTriggerCount);
   const prevEndTrigger = useRef(endTriggerCount);
+  const prevAgentIdRef = useRef(agent.id);
 
   mutedRef.current = isMuted;
 
@@ -128,46 +133,124 @@ export function LiveConsoleView({
     };
   }, []);
 
-  const stopLiveMicSession = () => {
+  // Stop any live session if operator switches to a different agent
+  useEffect(() => {
+    if (prevAgentIdRef.current !== agent.id) {
+      prevAgentIdRef.current = agent.id;
+      if (wsRef.current || micRef.current || startingRef.current) {
+        stopLiveMicSession();
+        setErrorMsg(null);
+      }
+    }
+  }, [agent.id]);
+
+  const stopLiveMicSession = (nextStatus: 'idle' | 'error' = 'idle') => {
+    sessionAttemptRef.current += 1;
+    startingRef.current = false;
+    activeGenerationRef.current += 1;
+
     micRef.current?.stop();
     micRef.current = null;
+
     playerRef.current?.dispose();
     playerRef.current = null;
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
     }
+
     setInterimCaller('');
     setInterimAgent('');
     setAudioLevel(0);
-    setLiveStatus('idle');
+    setLiveStatus(nextStatus);
+  };
+
+  const formatMicError = (err: unknown): string => {
+    const name = err instanceof Error ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'Microphone access was denied. Allow mic access in browser settings or switch to Relay Turn + TTS mode.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'No microphone was found on this device. Connect a mic or switch to Relay Turn + TTS mode.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'Microphone is busy in another app or tab. Close it and retry, or use Relay Turn + TTS mode.';
+    }
+    if (name === 'SecurityError' || name === 'NotSupportedError') {
+      return 'Live microphone capture requires a secure browser context (HTTPS or localhost). Switch to Relay Turn + TTS mode.';
+    }
+    return 'Could not start microphone audio. Switch to Relay Turn + TTS mode to test right away.';
+  };
+
+  const handleInterruptLive = () => {
+    activeGenerationRef.current += 1;
+    playerRef.current?.interrupt();
+    setInterimAgent('');
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'interrupt' }));
+    }
   };
 
   const handleStartLiveMic = async () => {
+    // Prevent duplicate live sessions from rapid clicks or overlapping triggers
+    if (startingRef.current || wsRef.current) {
+      return;
+    }
+    startingRef.current = true;
+    const attemptId = ++sessionAttemptRef.current;
+    activeGenerationRef.current = 1;
     setErrorMsg(null);
     setLiveStatus('connecting');
-    try {
-      const player = new GaplessPcmPlayer((lvl) => setAudioLevel(lvl));
-      playerRef.current = player;
 
-      const mic = await startMicPcmCapture({
+    let localMic: { stop: () => void } | null = null;
+    let localPlayer: GaplessPcmPlayer | null = null;
+
+    try {
+      localPlayer = new GaplessPcmPlayer((lvl) => setAudioLevel(lvl));
+      playerRef.current = localPlayer;
+
+      localMic = await startMicPcmCapture({
         isMutedRef: mutedRef,
         onChunk: (base64Pcm, rms) => {
+          if (attemptId !== sessionAttemptRef.current) return;
+          if (mutedRef.current) {
+            if (!playerRef.current?.hasQueuedAudio()) setAudioLevel(0);
+            return;
+          }
           if (rms > 0.04) setAudioLevel(rms);
           if (base64Pcm && wsRef.current?.readyState === WebSocket.OPEN) {
             wsRef.current.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
           }
         },
       });
-      micRef.current = mic;
 
-      const ticket = await getWsTicket('live');
-      if (!ticket) {
-        stopLiveMicSession();
-        setErrorMsg('Session expired. Sign in again to start a live microphone call.');
-        setLiveStatus('error');
+      // User ended call, switched agents, or unmounted while mic permission prompt was open
+      if (attemptId !== sessionAttemptRef.current) {
+        localMic.stop();
+        localPlayer.dispose();
         return;
       }
+      micRef.current = localMic;
+
+      const ticket = await getWsTicket('live');
+      if (attemptId !== sessionAttemptRef.current) {
+        localMic.stop();
+        localPlayer.dispose();
+        return;
+      }
+      if (!ticket) {
+        stopLiveMicSession('error');
+        setErrorMsg('Session expired. Sign in again to start a live microphone call.');
+        return;
+      }
+
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
         `${proto}//${window.location.host}/ws/live?agentId=${encodeURIComponent(agent.id)}&ticket=${encodeURIComponent(ticket)}`
@@ -175,55 +258,90 @@ export function LiveConsoleView({
       wsRef.current = ws;
 
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(event.data as string) as Record<string, unknown>;
         } catch {
           return;
         }
+
+        const msgGen = typeof msg.generation === 'number' ? msg.generation : undefined;
+
         if (msg.type === 'session' && typeof msg.callId === 'string') {
+          if (msgGen !== undefined) activeGenerationRef.current = msgGen;
           onRegisterLiveCallId(msg.callId);
         } else if (msg.type === 'ready') {
+          if (msgGen !== undefined) activeGenerationRef.current = Math.max(activeGenerationRef.current, msgGen);
+          startingRef.current = false;
           setLiveStatus('connected');
         } else if (msg.type === 'audio' && typeof msg.data === 'string') {
-          player.enqueueBase64Pcm(msg.data);
+          // Drop stale audio belonging to an interrupted/superseded turn
+          if (msgGen !== undefined && msgGen < activeGenerationRef.current) return;
+          if (msgGen !== undefined && msgGen > activeGenerationRef.current) {
+            activeGenerationRef.current = msgGen;
+          }
+          localPlayer?.enqueueBase64Pcm(msg.data);
         } else if (msg.type === 'inputTranscript' && typeof msg.text === 'string') {
           setInterimCaller(msg.text);
         } else if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
+          if (msgGen !== undefined && msgGen < activeGenerationRef.current) return;
+          if (msgGen !== undefined && msgGen > activeGenerationRef.current) {
+            activeGenerationRef.current = msgGen;
+          }
           setInterimAgent(msg.text);
         } else if (msg.type === 'interrupted') {
-          player.interrupt();
+          if (msgGen !== undefined) {
+            activeGenerationRef.current = Math.max(activeGenerationRef.current, msgGen);
+          } else {
+            activeGenerationRef.current += 1;
+          }
+          localPlayer?.interrupt();
           setInterimAgent('');
         } else if (msg.type === 'turnComplete') {
+          if (msgGen !== undefined) {
+            activeGenerationRef.current = Math.max(activeGenerationRef.current, msgGen);
+          }
           setInterimCaller('');
           setInterimAgent('');
+        } else if (msg.type === 'closed') {
+          stopLiveMicSession('idle');
         } else if (msg.type === 'error' && typeof msg.message === 'string') {
           setErrorMsg(msg.message);
-          setLiveStatus('error');
+          // Non-fatal invalid chunk warning shouldn't kill an otherwise healthy call
+          if (msg.code !== 'invalid_audio' && msg.code !== 'invalid_message') {
+            stopLiveMicSession('error');
+          }
         }
       };
 
       ws.onerror = () => {
+        if (wsRef.current !== ws) return;
         setErrorMsg('Could not open the live voice socket. You can also test via Relay Turn mode.');
-        setLiveStatus('error');
+        stopLiveMicSession('error');
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
         setLiveStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+        startingRef.current = false;
+        wsRef.current = null;
         micRef.current?.stop();
         micRef.current = null;
         playerRef.current?.dispose();
         playerRef.current = null;
+        setInterimCaller('');
+        setInterimAgent('');
         setAudioLevel(0);
       };
     } catch (err) {
-      stopLiveMicSession();
-      const message =
-        err instanceof Error && err.name === 'NotAllowedError'
-          ? 'Microphone access was denied. Allow mic access or switch to Relay Turn + TTS mode.'
-          : 'Could not start microphone audio. Switch to Relay Turn + TTS mode to test right away.';
-      setErrorMsg(message);
-      setLiveStatus('error');
+      if (attemptId === sessionAttemptRef.current) {
+        stopLiveMicSession('error');
+        setErrorMsg(formatMicError(err));
+      } else {
+        localMic?.stop();
+        localPlayer?.dispose();
+      }
     }
   };
 
@@ -290,8 +408,11 @@ export function LiveConsoleView({
     setErrorMsg(null);
     setDraftText('');
 
-    // If inside an active Gemini Live session, inject text directly into the live session
+    // If inside an active Gemini Live session, interrupt any queued speech before injecting text
     if (liveStatus === 'connected' && wsRef.current?.readyState === WebSocket.OPEN) {
+      activeGenerationRef.current += 1;
+      playerRef.current?.interrupt();
+      setInterimAgent('');
       wsRef.current.send(JSON.stringify({ type: 'text', text }));
       return;
     }
@@ -479,14 +600,24 @@ export function LiveConsoleView({
 
               <div className="flex items-center gap-2 shrink-0">
                 {mode === 'live-mic' && liveStatus === 'connected' && (
-                  <button
-                    type="button"
-                    onClick={() => setIsMuted((prev) => !prev)}
-                    className="flex min-h-[40px] items-center gap-2 rounded-md border border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/12 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {isMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                    <span>{isMuted ? 'Unmute' : 'Mute'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleInterruptLive}
+                      className="flex min-h-[40px] items-center gap-2 rounded-md border border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/12 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Square className="h-3 w-3" />
+                      <span>Interrupt</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsMuted((prev) => !prev)}
+                      className="flex min-h-[40px] items-center gap-2 rounded-md border border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/12 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                      <span>{isMuted ? 'Unmute' : 'Mute'}</span>
+                    </button>
+                  </>
                 )}
 
                 {mode === 'relay-turn' && (

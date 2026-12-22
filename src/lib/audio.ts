@@ -1,3 +1,30 @@
+export const LIVE_INPUT_SAMPLE_RATE = 16000;
+export const LIVE_OUTPUT_SAMPLE_RATE = 24000;
+
+/**
+ * Downsample mono Float32 PCM samples to 16 kHz for Gemini Live input.
+ * Returns the original array unchanged when the browser AudioContext already runs at 16 kHz.
+ */
+export function downsampleTo16kHz(samples: Float32Array, inputSampleRate: number): Float32Array {
+  if (!Number.isFinite(inputSampleRate) || inputSampleRate <= 0) return samples;
+  if (Math.abs(inputSampleRate - LIVE_INPUT_SAMPLE_RATE) < 1) {
+    return samples;
+  }
+  const ratio = inputSampleRate / LIVE_INPUT_SAMPLE_RATE;
+  const outputLength = Math.max(1, Math.floor(samples.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) {
+      sum += samples[j];
+    }
+    result[i] = sum / (end - start);
+  }
+  return result;
+}
+
 export function float32ToBase64Pcm16(samples: Float32Array): string {
   const buffer = new ArrayBuffer(samples.length * 2);
   const view = new DataView(buffer);
@@ -15,7 +42,16 @@ export function float32ToBase64Pcm16(samples: Float32Array): string {
 }
 
 export function base64Pcm16ToFloat32(base64: string): Float32Array {
-  const binary = atob(base64);
+  if (!base64 || typeof base64 !== 'string') return new Float32Array(0);
+  let binary: string;
+  try {
+    binary = atob(base64);
+  } catch {
+    return new Float32Array(0);
+  }
+  if (binary.length < 2 || binary.length % 2 !== 0) {
+    return new Float32Array(0);
+  }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -50,23 +86,25 @@ export class GaplessPcmPlayer {
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext({ sampleRate: 24000 });
+      this.ctx = new AudioContext({ sampleRate: LIVE_OUTPUT_SAMPLE_RATE });
       this.nextStartTime = this.ctx.currentTime;
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+      void this.ctx.resume().catch(() => {
+        // Ignore resume rejection if browser requires another gesture
+      });
     }
     return this.ctx;
   }
 
-  enqueueBase64Pcm(base64: string): void {
-    const ctx = this.ensureContext();
+  enqueueBase64Pcm(base64: string): boolean {
     const samples = base64Pcm16ToFloat32(base64);
-    if (samples.length === 0) return;
+    if (samples.length === 0) return false;
 
+    const ctx = this.ensureContext();
     this.onLevel?.(computeRmsLevel(samples));
 
-    const buffer = ctx.createBuffer(1, samples.length, 24000);
+    const buffer = ctx.createBuffer(1, samples.length, LIVE_OUTPUT_SAMPLE_RATE);
     buffer.getChannelData(0).set(samples);
 
     const source = ctx.createBufferSource();
@@ -84,14 +122,22 @@ export class GaplessPcmPlayer {
         this.onLevel?.(0);
       }
     };
+    return true;
+  }
+
+  hasQueuedAudio(): boolean {
+    return this.sources.size > 0;
   }
 
   interrupt(): void {
     for (const src of this.sources) {
+      // Detach handler first so stopping old nodes cannot clear level meter for a newer turn
+      src.onended = null;
       try {
         src.stop();
+        src.disconnect();
       } catch {
-        // Ignore stopped node
+        // Ignore already stopped node
       }
     }
     this.sources.clear();
@@ -104,7 +150,9 @@ export class GaplessPcmPlayer {
   dispose(): void {
     this.interrupt();
     if (this.ctx && this.ctx.state !== 'closed') {
-      void this.ctx.close();
+      void this.ctx.close().catch(() => {
+        // Ignore close failure
+      });
     }
     this.ctx = null;
   }
@@ -119,7 +167,13 @@ export async function playBase64Wav(base64Wav: string): Promise<HTMLAudioElement
 export async function startMicPcmCapture(params: {
   onChunk: (base64Pcm16: string, rms: number) => void;
   isMutedRef: { current: boolean };
-}): Promise<{ stop: () => void }> {
+}): Promise<{ stop: () => void; sampleRate: number }> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    const err = new Error('Microphone capture is not supported in this browser or context.');
+    err.name = 'NotSupportedError';
+    throw err;
+  }
+
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
@@ -129,41 +183,65 @@ export async function startMicPcmCapture(params: {
     },
   });
 
-  const ctx = new AudioContext({ sampleRate: 16000 });
-  if (ctx.state === 'suspended') {
-    await ctx.resume();
-  }
-  const source = ctx.createMediaStreamSource(stream);
-  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  let ctx: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
+  let stopped = false;
 
-  processor.onaudioprocess = (event) => {
-    const channelData = event.inputBuffer.getChannelData(0);
-    if (params.isMutedRef.current) {
-      params.onChunk('', 0);
-      return;
-    }
-    const rms = computeRmsLevel(channelData);
-    const base64 = float32ToBase64Pcm16(channelData);
-    params.onChunk(base64, rms);
-  };
-
-  source.connect(processor);
-  processor.connect(ctx.destination);
-
-  return {
-    stop: () => {
-      try {
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    try {
+      if (processor) {
+        processor.onaudioprocess = null;
         processor.disconnect();
-        source.disconnect();
-      } catch {
-        // Ignore already disconnected nodes
       }
-      for (const track of stream.getTracks()) {
+      source?.disconnect();
+    } catch {
+      // Ignore already disconnected nodes
+    }
+    for (const track of stream.getTracks()) {
+      try {
         track.stop();
+      } catch {
+        // Ignore track stop errors
       }
-      if (ctx.state !== 'closed') {
-        void ctx.close();
-      }
-    },
+    }
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {
+        // Ignore close errors
+      });
+    }
   };
+
+  try {
+    ctx = new AudioContext({ sampleRate: LIVE_INPUT_SAMPLE_RATE });
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const actualSampleRate = ctx.sampleRate;
+    source = ctx.createMediaStreamSource(stream);
+    processor = ctx.createScriptProcessor(2048, 1, 1);
+
+    processor.onaudioprocess = (event) => {
+      if (stopped) return;
+      if (params.isMutedRef.current) {
+        params.onChunk('', 0);
+        return;
+      }
+      const raw = event.inputBuffer.getChannelData(0);
+      const resampled = downsampleTo16kHz(raw, actualSampleRate);
+      const rms = computeRmsLevel(resampled);
+      const base64 = float32ToBase64Pcm16(resampled);
+      params.onChunk(base64, rms);
+    };
+
+    source.connect(processor);
+    processor.connect(ctx.destination);
+
+    return { stop, sampleRate: LIVE_INPUT_SAMPLE_RATE };
+  } catch (err) {
+    stop();
+    throw err;
+  }
 }
