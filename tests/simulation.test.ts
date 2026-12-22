@@ -57,6 +57,48 @@ test('simulation asks for a location instead of creating an incomplete dispatch'
   assert.match(result.replyText, /need the road or street/);
 });
 
+test('simulation combines a breakdown from an earlier turn with a location supplied later', async () => {
+  const fake = fakeStore();
+  const first = await runSimulationTurn({
+    agent: dispatchAgent,
+    callId: 'call-multiturn',
+    history: [],
+    callerText: 'My van has broken down. I need roadside assistance.',
+    store: fake.store as never,
+  });
+  assert.equal(fake.calls.length, 0);
+  assert.match(first.replyText, /need the road or street/);
+
+  const second = await runSimulationTurn({
+    agent: dispatchAgent,
+    callId: 'call-multiturn',
+    history: [
+      { speaker: 'caller', text: 'My van has broken down. I need roadside assistance.' },
+      { speaker: 'agent', text: first.replyText },
+    ],
+    callerText: 'The engine overheated on I-90 East near mile marker 14.',
+    store: fake.store as never,
+  });
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]?.args.location, 'I-90 East near mile marker 14');
+  assert.equal(fake.calls[0]?.args.issue, 'Vehicle breakdown');
+  assert.equal(fake.calls[0]?.args.vehicle, 'van');
+  assert.match(second.replyText, /local demo record, not a real-world dispatch/);
+});
+
+test('simulation does not create a second dispatch after a successful dispatch in the same call', async () => {
+  const fake = fakeStore();
+  const result = await runSimulationTurn({
+    agent: dispatchAgent,
+    callId: 'call-duplicate',
+    history: [{ speaker: 'agent', text: 'Simulation dispatch created. Confirmation HD-TEST; Unit 4 assigned.' }],
+    callerText: 'The engine overheated on I-90 East near mile marker 14.',
+    store: fake.store as never,
+  });
+  assert.equal(fake.calls.length, 0);
+  assert.match(result.replyText, /won't create a duplicate ticket/);
+});
+
 test('simulation refuses dispatch actions when the selected agent lacks that tool', async () => {
   const fake = fakeStore();
   const result = await runSimulationTurn({
