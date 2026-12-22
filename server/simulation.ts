@@ -1,6 +1,5 @@
-import type { VoiceAgent } from '../src/types/voice.ts';
 import type { RelayDeskStore } from './store.ts';
-import type { AgentTurnRunner, AgentTurnRunnerResult } from './gemini.ts';
+import type { AgentTurnRunner } from './gemini.ts';
 
 function extractDispatchLocation(text: string): string | null {
   const highway = text.match(/\b((?:I|US|SR|State Route|Highway|Route)[-\s]?\d{1,4}(?:\s+(?:East|West|North|South))?(?:\s+near\s+mile\s+marker\s+\d{1,4})?)\b/i);
