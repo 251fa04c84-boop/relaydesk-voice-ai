@@ -30,12 +30,14 @@ import {
   draftHackathonSubmission,
   GEMINI_MODELS,
   getAgentLiveFunctionDeclarations,
-  liveAi,
+  getGeminiLiveAi,
   runAgentTurn,
+  type LiveSessionConnectParams,
   synthesizeSpeechWav,
   type AgentTurnRunner,
   type RelayTurnMessage,
 } from './gemini.ts';
+import { runSimulationTurn } from './simulation.ts';
 
 const ALLOWED_VOICES = new Set<GeminiVoiceName>([
   'Zephyr',
@@ -65,7 +67,7 @@ export interface LiveSessionLike {
 }
 
 export type LiveSessionConnector = (
-  params: Parameters<typeof liveAi.live.connect>[0]
+  params: LiveSessionConnectParams
 ) => Promise<LiveSessionLike>;
 
 export interface RelayDeskServerOptions {
@@ -114,6 +116,9 @@ function extractGeminiErrorMessage(err: unknown): string {
           ? err.reason
           : '';
   if (raw) {
+    if (raw.toLowerCase().includes('not configured')) {
+      return 'Gemini Live is unavailable because no server-side API key is configured. Switch to Relay Turn simulation.';
+    }
     if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('401') || raw.includes('403')) {
       return 'Gemini API key issue. Check the attached key in Settings > Secrets.';
     }
@@ -165,9 +170,12 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   const maxWsPerIp = options.maxWsPerIp ?? 10;
   const maxLiveWsConcurrent = options.maxLiveWsConcurrent ?? 5;
 
-  const turnRunner = options.agentTurnRunner ?? runAgentTurn;
+  const geminiConfigured = Boolean(
+    process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
+  );
+  const turnRunner = options.agentTurnRunner ?? (geminiConfigured ? runAgentTurn : runSimulationTurn);
   const connectLiveSession: LiveSessionConnector =
-    options.liveSessionConnector ?? ((params) => liveAi.live.connect(params));
+    options.liveSessionConnector ?? ((params) => getGeminiLiveAi().live.connect(params));
   const fetchFn = options.fetchImpl ?? fetch;
 
   const isTwilioConfigured = () =>
@@ -511,6 +519,7 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
         replyText: result.replyText,
         latencyMs: result.latencyMs,
         toolsExecuted: result.toolsExecuted,
+        provider: options.agentTurnRunner ? 'custom' : (geminiConfigured ? 'gemini' : 'simulation'),
         audio,
       });
     } catch (err) {
