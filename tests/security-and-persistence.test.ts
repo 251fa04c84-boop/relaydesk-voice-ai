@@ -1621,6 +1621,39 @@ test('SQLite persistence survives full server close and restart', async () => {
 });
 
 
+test('orderly server shutdown closes active call sessions in persistent storage', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-shutdown-calls-'));
+  const dbPath = path.join(tempDir, 'shutdown.sqlite');
+  let first: Awaited<ReturnType<typeof createRelayDeskServer>> | undefined;
+  let second: Awaited<ReturnType<typeof createRelayDeskServer>> | undefined;
+  try {
+    first = await createRelayDeskServer({ dbPath, mountViteDev: false, nodeEnv: 'test' });
+    await new Promise<void>((resolve) => first!.server.listen(0, '127.0.0.1', () => resolve()));
+    const active = first.store.createCallSession({
+      agentId: 'harborline-dispatch',
+      source: 'live-mic',
+      includeGreeting: false,
+    });
+    assert.equal(first.store.getCallSession(active.id)?.status, 'active');
+
+    await first.close();
+    first = undefined;
+
+    second = await createRelayDeskServer({ dbPath, mountViteDev: false, nodeEnv: 'test' });
+    const restored = second.store.getCallSession(active.id);
+    assert.equal(restored?.status, 'failed');
+    assert.ok(restored?.endedAt);
+    assert.ok(restored?.messages.some((message) =>
+      message.toolName === 'turnCancelled' &&
+      message.text.includes('Call ended'),
+    ));
+  } finally {
+    if (second) await second.close();
+    if (first) await first.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('legacy ticket databases gain simulated provenance without losing existing tickets', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-migration-'));
   const dbPath = path.join(tempDir, 'legacy.sqlite');
