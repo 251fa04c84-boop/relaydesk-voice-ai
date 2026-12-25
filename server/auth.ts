@@ -289,15 +289,16 @@ export class OperatorAuthService {
     };
   }
 
-  revokeBearerToken(authHeader: string | undefined): void {
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return;
+  revokeBearerToken(authHeader: string | undefined): string | null {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const rawToken = authHeader.slice('Bearer '.length).trim();
-    if (!rawToken) return;
+    if (!rawToken) return null;
     const tokenHash = hashToken(rawToken);
     this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     for (const [ticket, entry] of this.wsTickets) {
       if (entry.tokenHash === tokenHash) this.wsTickets.delete(ticket);
     }
+    return tokenHash;
   }
 
   issueWsTicket(session: OperatorSession, purpose: 'events' | 'live'): { ticket: string; expiresAt: number } {
@@ -308,22 +309,22 @@ export class OperatorAuthService {
     return { ticket, expiresAt };
   }
 
-  consumeWsTicket(ticket: string | null, expectedPurpose: 'events' | 'live'): boolean {
+  consumeWsTicket(ticket: string | null, expectedPurpose: 'events' | 'live'): string | null {
     this.pruneExpiredTickets();
-    if (!ticket) return false;
+    if (!ticket) return null;
     const entry = this.wsTickets.get(ticket);
-    if (!entry) return false;
+    if (!entry) return null;
     // Always delete immediately so tickets are strictly single-use.
     this.wsTickets.delete(ticket);
-    if (entry.purpose !== expectedPurpose || entry.expiresAt <= Date.now()) return false;
+    if (entry.purpose !== expectedPurpose || entry.expiresAt <= Date.now()) return null;
     const session = this.db.prepare(
       'SELECT expires_at FROM sessions WHERE token_hash = ?'
     ).get(entry.tokenHash) as { expires_at: number } | undefined;
     if (!session || session.expires_at <= Date.now()) {
       if (session) this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(entry.tokenHash);
-      return false;
+      return null;
     }
-    return true;
+    return entry.tokenHash;
   }
 
   private pruneExpiredSessions(): void {
