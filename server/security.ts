@@ -13,30 +13,43 @@ export class SlidingWindowRateLimiter {
   private readonly maxKeys: number;
 
   constructor(maxKeys = 5000) {
-    this.maxKeys = maxKeys;
+    this.maxKeys = Number.isFinite(maxKeys) ? Math.max(1, Math.floor(maxKeys)) : 5000;
   }
 
   check(key: string, limit: number, windowMs: number, now = Date.now()): RateLimitResult {
     const cutoff = now - windowMs;
+    const existed = this.buckets.has(key);
     const existing = this.buckets.get(key) ?? [];
     const active = existing.filter((ts) => ts > cutoff);
+
+    if (!existed && this.buckets.size >= this.maxKeys) {
+      // Drop expired entries first. If all entries are active, evict the
+      // least-recently-used key so attacker-controlled key churn cannot grow
+      // this process-local map beyond maxKeys.
+      for (const [candidate, timestamps] of this.buckets) {
+        if (timestamps.every((ts) => ts <= cutoff)) this.buckets.delete(candidate);
+        if (this.buckets.size < this.maxKeys) break;
+      }
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value as string | undefined;
+        if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+      }
+    }
 
     if (active.length >= limit) {
       const oldest = active[0] ?? now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      // Refresh LRU position even for a rejected request.
+      this.buckets.delete(key);
       this.buckets.set(key, active);
       return { allowed: false, retryAfterSec, remaining: 0 };
     }
 
     active.push(now);
+    // Map insertion order is the LRU order; refreshing this key keeps the
+    // active bucket bounded without extending its rate-limit timestamps.
+    this.buckets.delete(key);
     this.buckets.set(key, active);
-
-    if (this.buckets.size > this.maxKeys) {
-      for (const [k, v] of this.buckets) {
-        if (v.every((ts) => ts <= cutoff)) this.buckets.delete(k);
-        if (this.buckets.size <= this.maxKeys) break;
-      }
-    }
 
     return {
       allowed: true,
@@ -67,7 +80,7 @@ export function computeTwilioSignature(
   for (const key of sortedKeys) {
     const raw = params[key];
     if (Array.isArray(raw)) {
-      for (const item of [...raw].map(String).sort()) {
+      for (const item of [...new Set(raw.map(String))].sort()) {
         data += key + item;
       }
     } else if (raw !== undefined && raw !== null) {
@@ -213,6 +226,14 @@ export function parseAllowedOrigins(appUrl: string): Set<string> {
     if (part.trim()) add(part.trim());
   }
   return allowed;
+}
+
+export function parseUpgradeRequestUrl(requestUrl: string | undefined, hostHeader: string | undefined): URL | null {
+  try {
+    return new URL(requestUrl || '/', `http://${hostHeader || 'localhost'}`);
+  } catch {
+    return null;
+  }
 }
 
 export function isOriginAllowed(
