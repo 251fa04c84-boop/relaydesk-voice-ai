@@ -16,12 +16,113 @@ import { DEFAULT_AGENTS } from './agents.ts';
 
 type EventListener = (event: ServerEvent) => void;
 
-const DISPATCH_UNITS = [
-  'Unit 04 · Heavy Tow',
-  'Unit 11 · Rapid Assist',
-  'Unit 07 · Utility Van',
-  'Unit 19 · Harbor Rescue',
+const DISPATCH_CAPABILITIES = [
+  { unit: 'Unit 04 · Heavy Tow', matches: /\b(tow|towing|tow truck)\b/i },
+  { unit: 'Unit 11 · Rapid Assist', matches: /\b(lockout|locked out|flat tire|tire failure|puncture)\b/i },
+  { unit: 'Unit 07 · Utility Van', matches: /\b(breakdown|broke down|battery|won't start|will not start|engine stalled|overheat)\b/i },
 ];
+
+function callerSafetyState(messages: TranscriptMessage[]): 'safe' | 'unsafe' | 'unknown' {
+  let state: 'safe' | 'unsafe' | 'unknown' = 'unknown';
+
+  for (const message of messages) {
+    if (message.speaker !== 'caller') continue;
+    const text = message.text.toLowerCase();
+
+    const unsafe =
+      /\b(not safe|unsafe|don't feel safe|do not feel safe|in the roadway|in a traffic lane|standing in (?:the )?(?:road|lane)|in traffic|cars are passing close)\b/i.test(text);
+
+    const safe =
+      /\b(i am safe|i'm safe|i am in a safe place|i'm in a safe place|i am in a safe spot|i'm in a safe spot|safely parked|parked safely|i am away from traffic|i'm away from traffic|i am off the road|i'm off the road)\b/i.test(text);
+
+    const negatedSafety = /\b(?:not|never|no longer)\s+(?:in )?(?:a )?safe\b|\b(?:don't|do not|can't|cannot)\s+(?:say|confirm|feel)\s+(?:that )?(?:i am |i'm )?safe\b/i.test(text);
+
+    const ambiguousSafety = /\b(?:not sure|unsure|maybe|perhaps|i think|i guess|probably)\b.{0,40}\bsafe\b|\bsafe\b.{0,40}\b(?:not sure|unsure|maybe|perhaps|i think|i guess)\b/i.test(text);
+
+    const explicitResolution =
+      /\b(i have moved away from traffic|i've moved away from traffic|i have moved to a safe place|i've moved to a safe place|i am now safely parked|i'm now safely parked|i have moved off the road|i've moved off the road)\b/i.test(text);
+
+    if (unsafe || negatedSafety) {
+      state = 'unsafe';
+    } else if (state === 'unsafe') {
+      if (explicitResolution) state = 'safe';
+    } else if (ambiguousSafety) {
+      state = 'unknown';
+    } else if (safe) {
+      state = 'safe';
+    }
+  }
+
+  return state;
+}
+
+function isExplicitDispatchAuthorization(text: string): boolean {
+  const normalized = text.trim().toLowerCase().replace(/[’]/g, "'").replace(/[.!?]+$/, '').trim();
+  return /^(?:yes|yes,? please|yes,? that(?:'s| is) correct|that's correct|that is correct|correct|go ahead|please do|i authorize(?: it)?|i confirm(?: the details)?)$/.test(normalized);
+}
+
+function isCompletedStagedReadBack(text: string, stagedText: unknown): boolean {
+  if (typeof stagedText !== 'string' || !stagedText.trim()) return false;
+  const spoken = text.trim();
+  const exactReadBack = stagedText.trim();
+  return spoken === exactReadBack ||
+    spoken === `${exactReadBack} This is a local demo only; no real crew is contacted.`;
+}
+
+function isDispatchAuthorizationInvalidation(message: TranscriptMessage | undefined): boolean {
+  return message?.speaker === 'tool' &&
+    ['interrupt', 'turnCancelled', 'turnSuperseded'].includes(message.toolName ?? '');
+}
+
+function hasValidDispatchAuthorization(params: {
+  messages: TranscriptMessage[];
+  args: Record<string, unknown>;
+  issue: string;
+  location: string;
+  vehicle: string;
+  severity: DispatchTicket['severity'];
+}): boolean {
+  let pendingStage: TranscriptMessage | undefined;
+  let pendingIndex = -1;
+  for (let index = params.messages.length - 1; index >= 0; index -= 1) {
+    const message = params.messages[index];
+    if (message?.speaker === 'tool' && message.toolName === 'prepareDispatch') {
+      pendingStage = message;
+      pendingIndex = index;
+      break;
+    }
+  }
+  const stageArgs = pendingStage?.toolArgs;
+  const stageResult = pendingStage?.toolResult;
+  const stageVehicle = typeof stageArgs?.vehicle === 'string' ? stageArgs.vehicle.trim() : '';
+  const stageIssue = typeof stageArgs?.issue === 'string' ? stageArgs.issue.trim() : '';
+  const stageLocation = typeof stageArgs?.location === 'string' ? stageArgs.location.trim() : '';
+  let latestInvalidationIndex = pendingIndex;
+  let readBackIndex = -1;
+  for (let index = pendingIndex + 1; index < params.messages.length; index += 1) {
+    const message = params.messages[index];
+    if (isDispatchAuthorizationInvalidation(message)) latestInvalidationIndex = index;
+    if (message?.speaker === 'agent') {
+      if (isCompletedStagedReadBack(message.text, stageResult?.readBackText)) {
+        readBackIndex = index;
+      } else {
+        // Any agent response between read-back and authorization revokes that
+        // read-back. The caller must hear the exact staged details again.
+        readBackIndex = -1;
+      }
+    }
+  }
+  const callerMessagesAfterReadBack = readBackIndex >= 0
+    ? params.messages.slice(readBackIndex + 1).filter((message) => message.speaker === 'caller')
+    : [];
+  const token = params.args.confirmationToken;
+  const dispatchVehicle = typeof params.args.vehicle === 'string' ? params.args.vehicle.trim() : '';
+  return typeof token === 'string' && stageResult?.ok === true && stageResult.confirmationToken === token &&
+    stageVehicle.length > 0 && stageIssue === params.issue && stageLocation === params.location &&
+    stageArgs?.severity === params.severity && dispatchVehicle === stageVehicle &&
+    readBackIndex > latestInvalidationIndex && callerMessagesAfterReadBack.length === 1 &&
+    isExplicitDispatchAuthorization(callerMessagesAfterReadBack[0]?.text ?? '');
+}
 
 const DEFAULT_LIGHTHOUSE_STATE: LighthouseState = {
   foghornActive: false,
@@ -228,10 +329,20 @@ export class RelayDeskStore {
     return true;
   }
 
-  private getMessagesForCall(callId: string): TranscriptMessage[] {
-    const rows = this.db
-      .prepare('SELECT * FROM messages WHERE call_id = ? ORDER BY seq ASC')
-      .all(callId) as Array<Record<string, unknown>>;
+  private getMessagesForCall(callId: string, limit?: number): TranscriptMessage[] {
+    let rows: Array<Record<string, unknown>>;
+    if (typeof limit === 'number' && Number.isInteger(limit) && limit > 0) {
+      rows = this.db.prepare("SELECT * FROM messages WHERE call_id = ? AND speaker IN ('caller', 'agent') ORDER BY seq DESC LIMIT ?")
+        .all(callId, limit).reverse() as Array<Record<string, unknown>>;
+      const staged = this.db.prepare("SELECT * FROM messages WHERE call_id = ? AND tool_name = 'prepareDispatch' ORDER BY seq DESC LIMIT 1")
+        .get(callId) as Record<string, unknown> | undefined;
+      const dispatched = this.db.prepare("SELECT * FROM messages WHERE call_id = ? AND tool_name = 'dispatchUnit' ORDER BY seq DESC LIMIT 1")
+        .get(callId) as Record<string, unknown> | undefined;
+      rows = [...rows, ...(staged ? [staged] : []), ...(dispatched ? [dispatched] : [])]
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+    } else {
+      rows = this.db.prepare('SELECT * FROM messages WHERE call_id = ? ORDER BY seq ASC').all(callId) as Array<Record<string, unknown>>;
+    }
 
     return rows.map((row) => ({
       id: String(row.id),
@@ -245,7 +356,7 @@ export class RelayDeskStore {
     }));
   }
 
-  private mapCallRow(row: Record<string, unknown>): CallSession {
+  private mapCallRow(row: Record<string, unknown>, messageLimit?: number): CallSession {
     const id = String(row.id);
     return {
       id,
@@ -260,7 +371,7 @@ export class RelayDeskStore {
       durationSec: Number(row.duration_sec ?? 0),
       avgLatencyMs: typeof row.avg_latency_ms === 'number' ? row.avg_latency_ms : null,
       toolCallCount: Number(row.tool_call_count ?? 0),
-      messages: this.getMessagesForCall(id),
+      messages: this.getMessagesForCall(id, messageLimit),
     };
   }
 
@@ -271,18 +382,18 @@ export class RelayDeskStore {
     return rows.map((row) => this.mapCallRow(row));
   }
 
-  getCallSession(id: string): CallSession | undefined {
+  getCallSession(id: string, messageLimit?: number): CallSession | undefined {
     const row = this.db
       .prepare('SELECT * FROM calls WHERE id = ?')
       .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapCallRow(row) : undefined;
+    return row ? this.mapCallRow(row, messageLimit) : undefined;
   }
 
-  findCallByTwilioSid(callSid: string): CallSession | undefined {
+  findCallByTwilioSid(callSid: string, messageLimit?: number): CallSession | undefined {
     const row = this.db
-      .prepare('SELECT * FROM calls WHERE twilio_call_sid = ?')
+      .prepare('SELECT * FROM calls WHERE twilio_call_sid = ? ORDER BY started_at DESC LIMIT 1')
       .get(callSid) as Record<string, unknown> | undefined;
-    return row ? this.mapCallRow(row) : undefined;
+    return row ? this.mapCallRow(row, messageLimit) : undefined;
   }
 
   createCallSession(params: {
@@ -399,8 +510,8 @@ export class RelayDeskStore {
 
   endCallSession(callId: string, status: 'completed' | 'failed' = 'completed'): CallSession | null {
     const existing = this.db
-      .prepare('SELECT started_at, status FROM calls WHERE id = ?')
-      .get(callId) as { started_at: string; status: string } | undefined;
+      .prepare('SELECT started_at, status, tool_call_count FROM calls WHERE id = ?')
+      .get(callId) as { started_at: string; status: string; tool_call_count: number } | undefined;
     if (!existing) return null;
     if (existing.status !== 'active') {
       return this.getCallSession(callId) ?? null;
@@ -412,9 +523,15 @@ export class RelayDeskStore {
       Math.round((new Date(endedAt).getTime() - new Date(existing.started_at).getTime()) / 1000)
     );
 
+    this.insertMessageInternal(callId, {
+      speaker: 'tool',
+      text: 'Call ended; any pending dispatch authorization was cancelled.',
+      toolName: 'turnCancelled',
+      toolResult: { cancelled: true },
+    }, endedAt);
     this.db
-      .prepare("UPDATE calls SET status = ?, ended_at = ?, duration_sec = ? WHERE id = ? AND status = 'active'")
-      .run(status, endedAt, durationSec, callId);
+      .prepare("UPDATE calls SET status = ?, ended_at = ?, duration_sec = ?, tool_call_count = ? WHERE id = ? AND status = 'active'")
+      .run(status, endedAt, durationSec, Number(existing.tool_call_count) + 1, callId);
 
     const updated = this.getCallSession(callId)!;
     this.broadcastEvent({ type: 'call:updated', payload: updated });
@@ -436,6 +553,7 @@ export class RelayDeskStore {
       assignedUnit: String(row.assigned_unit),
       etaMinutes: Number(row.eta_minutes),
       status: (row.status === 'en_route' || row.status === 'resolved' ? row.status : 'dispatched') as DispatchTicket['status'],
+      executionMode: 'simulated',
       createdAt: String(row.created_at),
     }));
   }
@@ -506,80 +624,380 @@ export class RelayDeskStore {
     name: string,
     args: Record<string, unknown>
   ): Record<string, unknown> {
-    if (name === 'dispatchUnit') {
-      const severityRaw = String(args.severity ?? 'priority').toLowerCase();
-      const severity: DispatchTicket['severity'] =
-        severityRaw === 'urgent' || severityRaw === 'routine' || severityRaw === 'priority'
-          ? severityRaw
-          : 'priority';
-
-      const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM tickets').get() as { cnt: number };
-      const assignedUnit = DISPATCH_UNITS[Number(countRow.cnt) % DISPATCH_UNITS.length];
-      const etaMinutes = severity === 'urgent' ? 11 : severity === 'priority' ? 18 : 29;
-
-      const ticket: DispatchTicket = {
-        id: `tkt_${crypto.randomUUID().slice(0, 8)}`,
-        code: shortCode('HD'),
-        callId,
-        callerIssue: String(args.issue ?? 'Roadside assistance requested').slice(0, 220),
-        location: String(args.location ?? 'Location pending verification').slice(0, 180),
-        vehicleOrUnit: String(args.vehicle ?? 'Standard vehicle').slice(0, 120),
-        severity,
-        assignedUnit,
-        etaMinutes,
-        status: 'dispatched',
-        createdAt: nowIso(),
+    if (name === 'prepareDispatch') {
+      let call: CallSession | undefined;
+      let agent: VoiceAgent | undefined;
+      try {
+        call = this.getCallSession(callId);
+        if (call) {
+          const agentRow = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(call.agentId) as Record<string, unknown> | undefined;
+          if (agentRow) agent = this.mapAgentRow(agentRow);
+        }
+      } catch {
+        return { ok: false, error: 'Call session could not be verified safely.' };
+      }
+      if (!call) return { ok: false, error: 'Call session not found.' };
+      if (!agent?.toolNames.includes('dispatchUnit')) {
+        return { ok: false, error: 'This call agent is not configured to prepare a dispatch.' };
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return { ok: false, error: 'Dispatch details must be an object.' };
+      }
+      const detail = (key: string, max: number): string | null => {
+        const value = args[key];
+        if (typeof value !== 'string') return null;
+        const trimmed = value.trim();
+        return trimmed && trimmed.length <= max ? trimmed : null;
       };
-
-      this.db
-        .prepare(`
-          INSERT INTO tickets (
-            id, code, call_id, caller_issue, location, vehicle_or_unit,
-            severity, assigned_unit, eta_minutes, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          ticket.id,
-          ticket.code,
-          ticket.callId,
-          ticket.callerIssue,
-          ticket.location,
-          ticket.vehicleOrUnit,
-          ticket.severity,
-          ticket.assignedUnit,
-          ticket.etaMinutes,
-          ticket.status,
-          ticket.createdAt
-        );
-
-      this.broadcastEvent({ type: 'ticket:upserted', payload: { ...ticket } });
+      const vehicle = detail('vehicle', 120);
+      const issue = detail('issue', 220);
+      const location = detail('location', 180);
+      const severity = args.severity;
+      if (!vehicle || !issue || !location || typeof severity !== 'string' || !['urgent', 'priority', 'routine'].includes(severity)) {
+        return { ok: false, error: 'A vehicle description, issue, location, and valid severity are required.' };
+      }
+      const safety = callerSafetyState(call.messages);
+      if (safety !== 'safe') {
+        return {
+          ok: false,
+          errorCode: safety === 'unsafe' ? 'CALLER_UNSAFE' : 'SAFETY_CONFIRMATION_REQUIRED',
+          error: safety === 'unsafe'
+            ? 'Dispatch blocked: caller has reported being in an unsafe position. No dispatch was created.'
+            : 'Dispatch blocked: explicit caller confirmation that they are in a safe place is required. No dispatch was created.',
+        };
+      }
+      const matchesUnit = DISPATCH_CAPABILITIES.some((entry) => entry.matches.test(issue));
+      if (!matchesUnit) {
+        return { ok: false, errorCode: 'NO_ELIGIBLE_UNIT', error: 'No synthetic demo unit is configured for this issue.' };
+      }
+      const readBackText = `Please confirm this simulated dispatch request: vehicle ${vehicle}; issue ${issue}; location ${location}. Should I create this simulated dispatch request? Please say yes or no.`;
       return {
         ok: true,
-        confirmationCode: ticket.code,
-        assignedUnit: ticket.assignedUnit,
-        etaMinutes: ticket.etaMinutes,
-        status: ticket.status,
+        confirmationToken: crypto.randomUUID(),
+        vehicle,
+        issue,
+        location,
+        severity,
+        readBackText,
+        simulation: true,
       };
     }
 
-    if (name === 'updateTicketStatus') {
-      const targetCode = String(args.code ?? '').trim().toUpperCase();
-      const nextStatusRaw = String(args.status ?? 'en_route').toLowerCase();
-      const nextStatus: DispatchTicket['status'] =
-        nextStatusRaw === 'resolved' || nextStatusRaw === 'en_route' || nextStatusRaw === 'dispatched'
-          ? nextStatusRaw
-          : 'en_route';
-
-      const allTickets = this.listTickets();
-      const match =
-        (targetCode ? allTickets.find((t) => t.code.toUpperCase() === targetCode) : undefined) ??
-        allTickets[0];
-
-      if (!match) {
-        return { ok: false, error: 'No open dispatch ticket found to update.' };
+    if (name === 'dispatchUnit') {
+      let call: CallSession | undefined;
+      let agent: VoiceAgent | undefined;
+      try {
+        call = this.getCallSession(callId);
+        if (call) {
+          const agentRow = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(call.agentId) as Record<string, unknown> | undefined;
+          if (!agentRow) return { ok: false, error: 'Call agent configuration could not be verified.' };
+          agent = this.mapAgentRow(agentRow);
+        }
+      } catch {
+        return { ok: false, error: 'Call session could not be verified safely. Please retry.' };
+      }
+      if (!call) return { ok: false, error: 'Call session not found.' };
+      if (!agent?.toolNames.includes('dispatchUnit')) {
+        return { ok: false, error: 'This call agent is not configured to dispatch units.' };
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return { ok: false, error: 'Dispatch input must be an object.' };
+      }
+      const stringField = (key: string, max: number, required: boolean): string | null => {
+        const value = args[key];
+        if (value === undefined && !required) return '';
+        if (typeof value !== 'string') return null;
+        const trimmed = value.trim();
+        return (!trimmed && required) || trimmed.length > max ? null : trimmed;
+      };
+      const issue = stringField('issue', 220, true);
+      const location = stringField('location', 180, true);
+      const vehicle = stringField('vehicle', 120, false);
+      if (issue === null || location === null || vehicle === null) {
+        return { ok: false, error: 'Dispatch issue, location, or vehicle is malformed or exceeds its maximum length.' };
+      }
+      const severityRaw = args.severity;
+      if (typeof severityRaw !== 'string' || !['urgent', 'priority', 'routine'].includes(severityRaw.trim().toLowerCase())) {
+        return { ok: false, error: 'Severity must be urgent, priority, or routine.' };
       }
 
-      const updated = this.updateTicketStatusById(match.id, nextStatus)!;
+      const safety = callerSafetyState(call.messages);
+      if (safety !== 'safe') {
+        return {
+          ok: false,
+          errorCode: safety === 'unsafe' ? 'CALLER_UNSAFE' : 'SAFETY_CONFIRMATION_REQUIRED',
+          error: safety === 'unsafe'
+            ? 'Dispatch blocked: caller has reported being in an unsafe position. Advise them to move away from traffic if they can do so safely and contact local emergency services if in immediate danger. No dispatch was created.'
+            : 'Dispatch blocked: explicit caller confirmation that they are in a safe place is required. No dispatch was created.',
+        };
+      }
+
+      const towing = /\b(tow|towing|tow truck)\b/i.test(issue);
+      const capability = DISPATCH_CAPABILITIES.find((entry) => entry.matches.test(issue));
+
+      if (!capability) {
+        return {
+          ok: false,
+          errorCode: 'NO_ELIGIBLE_UNIT',
+          error: 'No synthetic demo unit is configured for this issue. No dispatch was created.',
+        };
+      }
+
+      const existingDispatch = this.db
+        .prepare('SELECT ticket_id FROM dispatch_idempotency WHERE call_id = ?')
+        .get(callId) as { ticket_id: string } | undefined;
+      if (existingDispatch) {
+        const originalTicket = this.listTickets().find((entry) => entry.id === existingDispatch.ticket_id);
+        if (!originalTicket) {
+          return {
+            ok: false,
+            errorCode: 'DISPATCH_ALREADY_CREATED_TICKET_DELETED',
+            error: 'A dispatch was already created for this call, but its original ticket has been deleted. No replacement was created.',
+          };
+        }
+        return {
+          ok: true,
+          confirmationCode: originalTicket.code,
+          assignedUnit: originalTicket.assignedUnit,
+          etaMinutes: originalTicket.etaMinutes,
+          status: originalTicket.status,
+          executionMode: originalTicket.executionMode,
+          simulation: true,
+          idempotentReplay: true,
+        };
+      }
+
+      const severity = severityRaw.trim().toLowerCase() as DispatchTicket['severity'];
+      const authorized = hasValidDispatchAuthorization({
+        messages: call.messages, args, issue, location, vehicle, severity,
+      });
+      if (!authorized) {
+        return {
+          ok: false,
+          errorCode: 'DISPATCH_CONFIRMATION_REQUIRED',
+          error: 'A fresh exact detail read-back and explicit caller authorization are required before creating this simulated dispatch.',
+        };
+      }
+
+      const assignedUnit = capability.unit;
+
+      const etaMinutes = severity === 'urgent' ? 11 : severity === 'priority' ? 18 : 29;
+      let createdTicket: DispatchTicket;
+      let assignmentReason: string;
+      let transactionOpen = false;
+
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+        transactionOpen = true;
+
+        const existingDispatch = this.db
+          .prepare(
+            'SELECT ticket_id FROM dispatch_idempotency WHERE call_id = ?'
+          )
+          .get(callId) as { ticket_id: string } | undefined;
+
+        if (existingDispatch) {
+          const originalTicket = this.listTickets().find(
+            (entry) => entry.id === existingDispatch.ticket_id
+          );
+
+          this.db.exec('ROLLBACK;');
+          transactionOpen = false;
+
+          if (!originalTicket) {
+            return {
+              ok: false,
+              errorCode: 'DISPATCH_ALREADY_CREATED_TICKET_DELETED',
+              error: 'A dispatch was already created for this call, but its original ticket has been deleted. No replacement was created.',
+            };
+          }
+
+          return {
+            ok: true,
+            confirmationCode: originalTicket.code,
+            assignedUnit: originalTicket.assignedUnit,
+            etaMinutes: originalTicket.etaMinutes,
+            status: originalTicket.status,
+            executionMode: originalTicket.executionMode,
+            simulation: true,
+            idempotentReplay: true,
+          };
+        }
+
+        const currentCall = this.getCallSession(callId);
+        if (!currentCall) {
+          this.db.exec('ROLLBACK;');
+          transactionOpen = false;
+          return { ok: false, error: 'Call session could not be verified safely. Please retry.' };
+        }
+        const currentSafety = callerSafetyState(currentCall.messages);
+        if (currentSafety !== 'safe') {
+          this.db.exec('ROLLBACK;');
+          transactionOpen = false;
+          return {
+            ok: false,
+            errorCode: currentSafety === 'unsafe' ? 'CALLER_UNSAFE' : 'SAFETY_CONFIRMATION_REQUIRED',
+            error: currentSafety === 'unsafe'
+              ? 'Dispatch blocked: caller has reported being in an unsafe position. No dispatch was created.'
+              : 'Dispatch blocked: explicit caller confirmation that they are in a safe place is required. No dispatch was created.',
+          };
+        }
+        if (!hasValidDispatchAuthorization({ messages: currentCall.messages, args, issue, location, vehicle, severity })) {
+          this.db.exec('ROLLBACK;');
+          transactionOpen = false;
+          return {
+            ok: false,
+            errorCode: 'DISPATCH_CONFIRMATION_REQUIRED',
+            error: 'A fresh exact detail read-back and explicit caller authorization are required before creating this simulated dispatch.',
+          };
+        }
+
+        const ticket: DispatchTicket = {
+          id: `tkt_${crypto.randomUUID().slice(0, 8)}`,
+          code: shortCode('HD'),
+          callId,
+          callerIssue: issue,
+          location,
+          vehicleOrUnit: vehicle || 'Standard vehicle',
+          severity,
+          assignedUnit,
+          etaMinutes,
+          status: 'dispatched',
+          executionMode: 'simulated',
+          createdAt: nowIso(),
+        };
+
+        assignmentReason = towing
+          ? 'Explicit towing request matched the synthetic Heavy Tow capability.'
+          : `Issue "${issue}" matched the configured synthetic capability for ${capability.unit}.`;
+
+        this.db
+          .prepare(`
+            INSERT INTO tickets (
+              id, code, call_id, caller_issue, location, vehicle_or_unit,
+              severity, assigned_unit, eta_minutes, status, created_at, execution_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            ticket.id,
+            ticket.code,
+            ticket.callId,
+            ticket.callerIssue,
+            ticket.location,
+            ticket.vehicleOrUnit,
+            ticket.severity,
+            ticket.assignedUnit,
+            ticket.etaMinutes,
+            ticket.status,
+            ticket.createdAt,
+            ticket.executionMode
+          );
+
+        this.db
+          .prepare(`
+            INSERT INTO dispatch_idempotency (
+              call_id, ticket_id, confirmation_code, created_at
+            ) VALUES (?, ?, ?, ?)
+          `)
+          .run(callId, ticket.id, ticket.code, ticket.createdAt);
+
+        this.db.exec('COMMIT;');
+        transactionOpen = false;
+        createdTicket = ticket;
+      } catch {
+        if (transactionOpen) {
+          try {
+            this.db.exec('ROLLBACK;');
+          } catch {
+            // Transaction may already be closed.
+          }
+        }
+
+        return {
+          ok: false,
+          error: 'Dispatch could not be recorded safely. Please retry.',
+        };
+      }
+
+    this.broadcastEvent({
+      type: 'ticket:upserted',
+      payload: { ...createdTicket },
+    });
+
+    return {
+      ok: true,
+      confirmationCode: createdTicket.code,
+      assignedUnit: createdTicket.assignedUnit,
+      assignmentReason,
+      etaMinutes: createdTicket.etaMinutes,
+      status: createdTicket.status,
+      executionMode: createdTicket.executionMode,
+      simulation: true,
+      idempotentReplay: false,
+    };
+  }
+
+    if (name === 'updateTicketStatus') {
+      let call: CallSession | undefined;
+      let agent: VoiceAgent | undefined;
+      try {
+        call = this.getCallSession(callId);
+        if (call) {
+          const agentRow = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(call.agentId) as Record<string, unknown> | undefined;
+          if (!agentRow) return { ok: false, error: 'Call agent configuration could not be verified.' };
+          agent = this.mapAgentRow(agentRow);
+        }
+      } catch {
+        return { ok: false, error: 'Call session could not be verified safely. Please retry.' };
+      }
+      if (!call) return { ok: false, error: 'Call session not found.' };
+      if (!agent?.toolNames.includes('updateTicketStatus')) {
+        return { ok: false, error: 'This call agent is not configured to update ticket status.' };
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        return { ok: false, error: 'Ticket update input must be an object.' };
+      }
+      const code = args.code;
+      const status = args.status;
+      if (typeof code !== 'string' || !/^HD-[0-9]{4}$/.test(code)) {
+        return { ok: false, error: 'A valid dispatch confirmation code is required.' };
+      }
+      if (typeof status !== 'string' || !['en_route', 'resolved'].includes(status)) {
+        return { ok: false, error: 'Status must be en_route or resolved.' };
+      }
+
+      let updated: DispatchTicket | null = null;
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+        const match = this.db.prepare(
+          'SELECT id, status FROM tickets WHERE code = ? AND call_id = ?'
+        ).get(code.trim(), callId) as { id: string; status: string } | undefined;
+        if (!match) {
+          this.db.exec('ROLLBACK;');
+          return { ok: false, error: 'No matching dispatch ticket was found for this call.' };
+        }
+        const expected = status === 'en_route' ? 'dispatched' : 'en_route';
+        if (match.status !== expected) {
+          this.db.exec('ROLLBACK;');
+          return { ok: false, error: 'Ticket status transition is not allowed.' };
+        }
+        const result = this.db.prepare(
+          'UPDATE tickets SET status = ? WHERE id = ? AND call_id = ? AND status = ?'
+        ).run(status, match.id, callId, expected);
+        if (Number(result.changes) !== 1) {
+          this.db.exec('ROLLBACK;');
+          return { ok: false, error: 'Ticket status changed before the update could be confirmed.' };
+        }
+        this.db.exec('COMMIT;');
+        updated = this.listTickets().find((ticket) => ticket.id === match.id) ?? null;
+      } catch {
+        try { this.db.exec('ROLLBACK;'); } catch { /* Transaction may already be closed. */ }
+        return { ok: false, error: 'Ticket status could not be updated safely. Please retry.' };
+      }
+      if (!updated || updated.status !== status || updated.callId !== callId) {
+        return { ok: false, error: 'Ticket status update could not be verified.' };
+      }
+      this.broadcastEvent({ type: 'ticket:upserted', payload: { ...updated } });
       return {
         ok: true,
         confirmationCode: updated.code,
@@ -743,14 +1161,23 @@ export class RelayDeskStore {
     return entry;
   }
 
-  updateTicketStatusById(id: string, status: DispatchTicket['status']): DispatchTicket | null {
+  updateTicketStatusById(
+    id: string,
+    status: DispatchTicket['status']
+  ): { ticket: DispatchTicket; changed: boolean } | null {
     const result = this.db
-      .prepare('UPDATE tickets SET status = ? WHERE id = ?')
-      .run(status, id);
-    if (Number(result.changes) === 0) return null;
+      .prepare('UPDATE tickets SET status = ? WHERE id = ? AND status <> ?')
+      .run(status, id, status);
+    if (Number(result.changes) === 0) {
+      const exists = this.db.prepare('SELECT 1 AS found FROM tickets WHERE id = ?').get(id);
+      if (!exists) return null;
+      const unchanged = this.listTickets().find((ticket) => ticket.id === id);
+      return unchanged ? { ticket: unchanged, changed: false } : null;
+    }
     const updated = this.listTickets().find((t) => t.id === id) ?? null;
-    if (updated) this.broadcastEvent({ type: 'ticket:upserted', payload: { ...updated } });
-    return updated;
+    if (!updated) return null;
+    this.broadcastEvent({ type: 'ticket:upserted', payload: { ...updated } });
+    return { ticket: updated, changed: true };
   }
 
   toggleFoghornDirect(active: boolean): LighthouseState {

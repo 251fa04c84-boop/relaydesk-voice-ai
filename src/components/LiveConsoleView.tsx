@@ -253,8 +253,11 @@ export function LiveConsoleView({
       }
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const resumeCallId = activeCall?.status === 'active' && activeCall.source === 'live-mic' && activeCall.agentId === agent.id
+        ? `&callId=${encodeURIComponent(activeCall.id)}`
+        : '';
       const ws = new WebSocket(
-        `${proto}//${window.location.host}/ws/live?agentId=${encodeURIComponent(agent.id)}&ticket=${encodeURIComponent(ticket)}`
+        `${proto}//${window.location.host}/ws/live?agentId=${encodeURIComponent(agent.id)}&ticket=${encodeURIComponent(ticket)}${resumeCallId}`
       );
       wsRef.current = ws;
 
@@ -856,7 +859,9 @@ export function LiveConsoleView({
                   : 'Dispatch Board'}
             </h3>
             <p className="mt-0.5 text-xs text-[#526071]">
-              Live records written by voice tool calls
+              {agent.id === 'harborline-dispatch'
+                ? 'Local demo records created by simulated turns'
+                : 'Records written by agent tools'}
             </p>
           </div>
           <span className="font-mono text-xs text-[#526071] tabular-nums">
@@ -975,7 +980,7 @@ export function LiveConsoleView({
             )
           ) : tickets.length === 0 ? (
             <div className="px-6 py-10 text-sm leading-relaxed text-[#526071]">
-              No dispatch tickets yet. Report a breakdown, lockout, or hazard on the call and Tessa will assign a crew here automatically.
+              No simulated dispatch records yet. Report a breakdown or lockout on the call and Tessa will create a local demo record here. No real crew is contacted.
             </div>
           ) : (
             tickets.map((tkt) => (
@@ -984,6 +989,9 @@ export function LiveConsoleView({
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-[#0F172A]">
                       {tkt.callerIssue}
+                    </div>
+                    <div className="mt-1 inline-flex rounded bg-[#FFF4E5] px-2 py-0.5 text-[10px] font-semibold tracking-wide text-[#9A5700]">
+                      SIMULATED · LOCAL DEMO
                     </div>
                     <div className="mt-0.5 text-xs text-[#526071] tabular-nums">
                       <span className="font-mono">{tkt.code}</span> · {tkt.severity} · ETA {tkt.etaMinutes} min

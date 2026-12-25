@@ -1,12 +1,14 @@
 import 'dotenv/config';
 import { createRelayDeskServer } from './server/app.ts';
+import { resolveListenHost } from './server/config.ts';
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = resolveListenHost(process.env.HOST);
 
 async function startServer() {
   const { server, close } = await createRelayDeskServer();
 
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, HOST, () => {
     console.log(`RelayDesk server running on http://localhost:${PORT}`);
   });
 

@@ -23,6 +23,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.`;
 
 export function buildDefaultDescription(agent: VoiceAgent, appUrl: string): string {
+  const isHarborline = agent.id === 'harborline-dispatch';
   return `# RelayDesk — ${agent.name}
 
 **Track:** ${agent.trackLabel}
@@ -30,46 +31,46 @@ export function buildDefaultDescription(agent: VoiceAgent, appUrl: string): stri
 ## What it does
 ${agent.description}
 
-Instead of leaving callers trapped in hold music or rigid DTMF menus, RelayDesk answers the phone with a responsive, interruptible voice AI agent that listens naturally, executes real actions mid-call (${agent.toolNames.join(', ')}), and updates a live operator console in real time.
+RelayDesk combines a traceable operator console with configurable voice integrations. The verified no-key Harborline experience is a deterministic, text-based local simulation: it requires explicit caller safety confirmation, blocks dispatch when the caller may be unsafe, records each simulated action, prevents duplicate dispatch records per call, and persists operator status updates. Its dispatch records, assigned units, confirmation codes, and ETAs are synthetic demo values. No real crew is contacted, no real-world dispatch is made, and the recorded status does not describe a real field response.
+
+${isHarborline ? 'For Harborline, the no-key path demonstrates safety-aware dispatch handling and persistent local records without claiming real-world service.' : 'The no-key deterministic simulation currently supports Harborline Dispatch; the other agent workflows require a configured Gemini provider.'} Gemini-powered turns and browser microphone voice, and Twilio ConversationRelay PSTN calls, are implemented integration paths that require provider configuration. They should be presented as live capabilities only after separate end-to-end verification.
 
 ## Who it is for
-- **Track 1 teams** running after-hours dispatch, booking, roadside assistance, or concierge hotlines that need structured tickets and reservations created during a phone call.
+- **Track 1 teams** exploring after-hours dispatch, booking, roadside assistance, or concierge workflows with structured local records.
 - **Track 2 creators** building interactive audio fiction, mysteries, and character hotlines where caller choices change live world state.
 
 ## How it uses Twilio
-- **Twilio ConversationRelay TwiML Webhook** (\`${appUrl}/twilio/voice\`): Returns escaped TwiML pointing inbound and outbound calls straight to our WebSocket relay with \`interruptible="true"\` and DTMF detection.
-- **ConversationRelay WebSocket Server** (\`/twilio/relay\`): Processes \`setup\`, \`prompt\`, \`dtmf\`, and \`interrupt\` frames, executes Gemini function calls against server state, and streams natural spoken replies back over the phone call.
-- **Outbound Call Trigger** (\`/api/twilio/call\`): Lets judges trigger a live outbound phone call via the Twilio REST API once server-side credentials are configured.
-- **Live Browser Call Desk**: Uses \`gemini-4-live\` full-duplex WebSocket audio alongside \`gemini-helium\` ConversationRelay turns and \`gemini-3.8\` TTS so anyone can test immediately in the browser.`;
+- **Twilio ConversationRelay integration** (\`${appUrl}/twilio/voice\`, \`/twilio/relay\`): The webhook returns escaped TwiML and the relay handles ConversationRelay frames. Live PSTN use requires Twilio credentials and public endpoint configuration; it has not been verified with a live call here.
+- **Outbound call integration** (\`/api/twilio/call\`): The authenticated route can request a call through the Twilio REST API when credentials, outbound opt-in, and destination controls are configured. It has not been verified against a live Twilio account.
+- **Gemini and browser voice integration**: Gemini-powered turns, TTS, and full-duplex browser microphone sessions are implemented for configured Gemini access. The no-key Harborline demo is text-based and does not provide Gemini speech or browser voice.`;
 }
 
 export function buildDefaultVideoScript(agent: VoiceAgent): string {
   return `# 3-Minute Demo Video Script — ${agent.name}
 
-Target runtime: 2:35 (strictly under the 3:00 cap).
+Demo shown: RelayDesk’s verified Harborline Dispatch text simulation.
 
-**0:00 – 0:15 | Live Call Cold Open**
-- *Visual:* Open directly on RelayDesk Live Console with ${agent.name} connected. No intro slide or loading screen.
-- *Action:* Press **Start Live Call**. Speak immediately: "${agent.starterPrompts[0] ?? 'Hello, I need help right away.'}"
-- *Audio:* Let ${agent.name} answer naturally with voice and create a live action record on the right panel.
+Target runtime: 2:35 (strictly under the 3:00 cap). Demonstrate the verified deterministic Harborline text workflow. Do not imply that this no-key run is a live phone call or real dispatch.
 
-**0:15 – 0:55 | Mid-Call Tool Execution & Interruption**
-- *Visual:* Keep the transcript and Live Action Board side by side.
-- *Action:* Interrupt ${agent.name} mid-sentence with a follow-up detail ("${agent.starterPrompts[1] ?? 'Actually, update that request now.'}").
-- *Voiceover:* Explain that ConversationRelay and Gemini Live handle natural barge-in while executing real tools (${agent.toolNames.join(', ')}).
+**0:00 – 0:25 | Deterministic Text Demo**
+- *Visual:* Open RelayDesk, select **Harborline Dispatch**, choose **Relay Turn + TTS**, and show **Execution: Deterministic simulation**.
+- *Action:* Start a call session and enter: “I’m in a safe place away from traffic.” Explain that this verified no-key path uses text turns; it does not provide Gemini speech or a live phone call.
 
-**0:55 – 1:40 | Twilio Phone Integration**
-- *Visual:* Switch to **Twilio Setup**.
-- *Show:* Point at the live \`/twilio/voice\` TwiML webhook, the \`wss://.../twilio/relay\` WebSocket endpoint, the generated \`<ConversationRelay>\` XML, and the E.164 outbound call trigger.
-- *Voiceover:* "Every inbound Twilio call hits our Express webhook and streams straight into the same Gemini tool loop you just saw."
+**0:25 – 1:10 | Safety-Gated Dispatch Record**
+- *Visual:* Keep the transcript beside the Dispatch Board.
+- *Action:* Enter “My car has a flat tire.” Show that the simulation requests a location and creates no record yet. Then enter “I’m on I-90 mile 14.”
+- *Voiceover:* Point out the explicit safety requirement and that a caller reporting an unsafe position is blocked until they explicitly confirm they have reached safety.
 
-**1:40 – 2:15 | Track 1 & Track 2 Flexibility**
-- *Visual:* Open **Agents** and switch between Harborline Dispatch, Hotel Vesper Desk, and Captain Marek.
-- *Action:* Click **Preview Voice** on one alternate persona and show the live persona editor.
+**1:10 – 1:50 | Traceability and Duplicate Prevention**
+- *Visual:* Show the single **SIMULATED · LOCAL DEMO** card, its confirmation code, synthetic unit, demo ETA, location, and dispatched status.
+- *Voiceover:* Explain that the record is persisted locally and idempotency prevents a second dispatch record for the same call. The displayed unit, code, ETA, and status are demo data; no crew is contacted.
 
-**2:15 – 2:35 | Wrap & Call Logs**
-- *Visual:* Open **Call Logs** showing the recorded call, duration, tool actions, and measured turn latency.
-- *Close:* Read the test access details clearly and end cleanly.`;
+**1:50 – 2:15 | Persistent Operator Updates**
+- *Action:* As the operator, change the card to **En Route**, then **Resolved**. Refresh or revisit the board and show the persisted status.
+
+**2:15 – 2:35 | Configurable Integrations**
+- *Visual:* Show the Twilio Setup endpoints and generated TwiML as integration configuration surfaces.
+- *Close:* State that Gemini browser voice and Twilio PSTN paths require provider configuration and separate live verification; do not present them as tested in this text demo.`;
 }
 
 export function buildDefaultArchitecture(agent: VoiceAgent, appUrl: string): string {
@@ -79,16 +80,16 @@ export function buildDefaultArchitecture(agent: VoiceAgent, appUrl: string): str
 1. **Inbound or Outbound PSTN Call (Twilio)**
    - Caller dials a Twilio phone number (or a judge triggers \`POST /api/twilio/call\`).
    - Twilio sends a webhook to \`POST ${appUrl}/twilio/voice?agentId=${agent.id}\`.
-   - When \`TWILIO_AUTH_TOKEN\` is configured, the server verifies \`X-Twilio-Signature\` via HMAC-SHA1 and constant-time comparison.
+   - In production, missing Twilio auth configuration fails closed; when configured, the server verifies \`X-Twilio-Signature\` via HMAC-SHA1 and constant-time comparison. Live PSTN behavior requires provider setup and end-to-end verification.
    - Express responds with XML-escaped TwiML containing \`<Connect><ConversationRelay url="wss://.../twilio/relay" interruptible="true" dtmfDetection="true" /></Connect>\`.
 
 2. **Real-Time WebSocket Relay (\`/twilio/relay\`)**
    - Handles Twilio \`setup\`, \`prompt\`, \`dtmf\`, and \`interrupt\` JSON frames.
-   - Runs a stateless Gemini Interactions API turn (\`gemini-helium\`, \`thinking_level: "minimal"\`, \`store: false\`) with custom tool schemas (${agent.toolNames.join(', ')}).
-   - Tool executions update the authoritative server store and broadcast live deltas over \`/ws/events\` so connected browser consoles reflect every ticket, reservation, or lighthouse log entry instantly.
+   - With Gemini configured, runs a stateless Gemini Interactions API turn (\`gemini-helium\`, \`thinking_level: "minimal"\`, \`store: false\`) with custom tool schemas (${agent.toolNames.join(', ')}). Without a Gemini key, Relay Turn uses the deterministic text simulation for Harborline Dispatch.
+   - Tool executions update the server store and broadcast deltas over \`/ws/events\`. Harborline dispatch records, synthetic units, confirmation codes, ETAs, and statuses are local demo data; no real crew or dispatch service is involved.
 
 3. **Full-Duplex Browser Voice Bridge (\`/ws/live\`)**
-   - Streams 16kHz mono PCM audio from the browser microphone to \`gemini-4-live\` on \`v1beta\`.
+   - When Gemini access and browser microphone permission are configured, streams 16kHz mono PCM audio from the browser microphone to \`gemini-4-live\` on \`v1beta\`. This integration path requires separate live verification and is not part of the no-key text demo.
    - Receives 24kHz PCM audio output played back via a gapless \`AudioContext\` scheduler, alongside live input/output audio transcription and real tool call execution.
 
 4. **Security & Secrets Boundary**

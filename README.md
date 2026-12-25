@@ -8,7 +8,7 @@ Built for the **Twilio Voice AI Hackathon**, RelayDesk supports both **Track 1 (
 
 | Agent | Track | What It Does | Live Tools |
 | --- | --- | --- | --- |
-| **Harborline Dispatch** | Track 1 · Voice AI Agent | Hands-free roadside and field dispatcher that triages breakdowns, verifies hazards, assigns crews, and creates dispatch tickets mid-call. | `dispatchUnit`, `updateTicketStatus` |
+| **Harborline Dispatch** | Track 1 · Voice AI Agent | Hands-free roadside dispatch demo that triages breakdowns, verifies caller safety, and creates simulated local tickets with synthetic demo units. Operators can update the demo ticket status. | `dispatchUnit`, `updateTicketStatus` |
 | **Hotel Vesper Desk** | Track 1 · Voice AI Agent | After-hours boutique hotel concierge that checks room availability, answers policy questions, and books reservations over voice. | `checkAvailability`, `createReservation` |
 | **Captain Marek** | Track 2 · Voice-First NPC | Weathered keeper of Lighthouse 14 calling through a North Sea storm. Reacts dynamically to caller choices, logs clues, sounds the foghorn, and tracks weather readings. | `recordLighthouseClue`, `toggleFoghorn`, `updateSeaCondition` |
 
@@ -78,7 +78,7 @@ NODE_ENV=production npm start
 - **Operator Auth**: Bearer tokens held in browser memory (never `localStorage`), SHA-256 hashed in SQLite `sessions`, protecting `/api/state`, `/api/config`, agent CRUD, call sessions, action mutations, relay turns, TTS previews, draft generation, and `/api/twilio/call`.
 - **WebSocket Protection**: `/ws/events` and `/ws/live` enforce allowed `Origin` checks and single-use 30-second tickets minted via `POST /api/auth/ws-ticket`, plus payload size and concurrent connection caps.
 - **Twilio Webhook & Relay Signatures**: `POST /twilio/voice`, `POST /twilio/status`, `WS /twilio/relay`, and `WS /twilio/media` validate `X-Twilio-Signature` (HMAC-SHA1 + timing-safe comparison). In production (`NODE_ENV=production`), missing `TWILIO_AUTH_TOKEN` fails closed (`503`).
-- **Outbound Call Guardrails**: `POST /api/twilio/call` requires operator sign-in, explicit `ENABLE_OUTBOUND_CALLS=true`, strict E.164 format, `TWILIO_ALLOWED_DESTINATIONS` allowlist, 60-second same-number cooldown, and hourly/daily rate caps.
+- **Outbound Call Guardrails**: `POST /api/twilio/call` requires operator sign-in, explicit `ENABLE_OUTBOUND_CALLS=true`, strict E.164 format, a `TWILIO_ALLOWED_DESTINATIONS` allowlist unless `TWILIO_ALLOW_ANY_DESTINATION=true` is explicitly enabled, a 60-second same-number cooldown, and hourly/daily rate caps.
 - **Privacy**: Unauthenticated `/api/health` exposes only minimal readiness booleans (no phone numbers, transcripts, or secrets). Outbound/logged phone numbers are masked.
 
 ## Verified Status

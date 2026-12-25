@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import type { Request } from 'express';
 
 export interface RateLimitResult {
@@ -137,17 +138,22 @@ export function validateTwilioWebhookRequest(params: {
 export function buildCandidateWebhookUrls(
   baseUrl: string,
   reqPath: string,
-  req?: { headers: Record<string, unknown>; protocol?: string }
+  req?: { headers: Record<string, unknown>; socket?: object },
+  trustedProxyIps?: string | readonly string[]
 ): string[] {
   const urls = new Set<string>();
   const normalizedBase = baseUrl.replace(/\/+$/, '');
   urls.add(`${normalizedBase}${reqPath}`);
   if (req) {
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    const trustForwarded = isTrustedCloudflareProxyRequest(req as Request, trustedProxyIps);
+    const directProto = req.socket && 'encrypted' in req.socket && (req.socket as { encrypted?: unknown }).encrypted
+      ? 'https'
+      : 'http';
+    const proto = String((trustForwarded && req.headers['x-forwarded-proto']) || directProto)
       .split(',')[0]
       .trim()
       .toLowerCase();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const host = String((trustForwarded && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (host) {
@@ -170,14 +176,15 @@ export function buildCandidateWsUrls(
   urls.add(httpUrl);
 
   if (req) {
+    const trustForwarded = isTrustedCloudflareProxyRequest(req as Request);
     const isEncrypted =
       Boolean(req.socket && 'encrypted' in req.socket && (req.socket as { encrypted?: unknown }).encrypted);
     const defaultProto = isEncrypted ? 'https' : 'http';
-    const protoHeader = String(req.headers['x-forwarded-proto'] || defaultProto)
+    const protoHeader = String((trustForwarded && req.headers['x-forwarded-proto']) || defaultProto)
       .split(',')[0]
       .trim()
       .toLowerCase();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const host = String((trustForwarded && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (host) {
@@ -257,12 +264,46 @@ export function maskPhoneNumber(phone: string | null): string | null {
   return `${trimmed.slice(0, 3)}•••${trimmed.slice(-4)}`;
 }
 
-export function getClientIp(req: Pick<Request, 'headers' | 'socket'>): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim().slice(0, 64);
+function normalizeIp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const candidate = value.trim().replace(/^\[([^\]]+)\](?::\d+)?$/, '$1');
+  const normalized = candidate.toLowerCase().startsWith('::ffff:') ? candidate.slice(7) : candidate;
+  return isIP(normalized) ? normalized.toLowerCase() : undefined;
+}
+
+export function parseTrustedProxyIps(value = process.env.TRUSTED_PROXY_IPS || ''): string[] {
+  return [...new Set(value.split(',').map(normalizeIp).filter((ip): ip is string => Boolean(ip)))];
+}
+
+function trustedCloudflareClientIp(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): string | undefined {
+  const peerIp = normalizeIp(req.socket?.remoteAddress);
+  const trustedIps = typeof trustedProxyIps === 'string' ? parseTrustedProxyIps(trustedProxyIps) : trustedProxyIps;
+  if (!peerIp || !trustedIps.includes(peerIp)) return undefined;
+
+  const clientIp = normalizeIp(req.headers['cf-connecting-ip']);
+  const ray = req.headers['cf-ray'];
+  if (!clientIp || typeof ray !== 'string' || !/^[a-f0-9]{16,32}(?:-[a-z]{3})?$/i.test(ray.trim())) {
+    return undefined;
   }
-  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+  return clientIp;
+}
+
+export function isTrustedCloudflareProxyRequest(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): boolean {
+  return trustedCloudflareClientIp(req, trustedProxyIps) !== undefined;
+}
+
+export function getClientIp(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): string {
+  const peerIp = normalizeIp(req.socket?.remoteAddress);
+  return trustedCloudflareClientIp(req, trustedProxyIps) || peerIp || 'unknown';
 }
 
 export function escapeXml(value: string): string {
