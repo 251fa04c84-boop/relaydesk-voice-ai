@@ -203,6 +203,7 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
     envPassword: options.operatorPassword,
     envSetupToken: options.operatorSetupToken,
   });
+  const operatorSockets = new Map<string, Set<WebSocket>>();
 
   const twilioAccountSid = options.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '';
   const twilioAuthToken = options.twilioAuthToken ?? process.env.TWILIO_AUTH_TOKEN ?? '';
@@ -431,7 +432,14 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
-    auth.revokeBearerToken(req.headers.authorization);
+    const revokedTokenHash = auth.revokeBearerToken(req.headers.authorization);
+    if (revokedTokenHash) {
+      const sockets = operatorSockets.get(revokedTokenHash);
+      if (sockets) {
+        for (const socket of sockets) socket.close(1008, 'Operator session revoked');
+        operatorSockets.delete(revokedTokenHash);
+      }
+    }
     res.json({ ok: true });
   });
 
@@ -952,6 +960,18 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   let activeLiveSessions = 0;
   const wsConnectionsByIp = new Map<string, number>();
 
+  const trackOperatorSocket = (ws: WebSocket, tokenHash: string) => {
+    const sockets = operatorSockets.get(tokenHash) ?? new Set<WebSocket>();
+    sockets.add(ws);
+    operatorSockets.set(tokenHash, sockets);
+    const release = () => {
+      sockets.delete(ws);
+      if (sockets.size === 0) operatorSockets.delete(tokenHash);
+    };
+    ws.once('close', release);
+    ws.once('error', release);
+  };
+
   const trackWsLifecycle = (ws: WebSocket, ip: string, isLive = false) => {
     totalWsConnections += 1;
     wsConnectionsByIp.set(ip, (wsConnectionsByIp.get(ip) ?? 0) + 1);
@@ -1023,7 +1043,8 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
 
       const purpose = pathname === '/ws/live' ? 'live' : 'events';
       const ticket = parsedUrl.searchParams.get('ticket');
-      if (!auth.consumeWsTicket(ticket, purpose)) {
+      const operatorTokenHash = auth.consumeWsTicket(ticket, purpose);
+      if (!operatorTokenHash) {
         rejectUpgrade(socket, 401, 'Unauthorized');
         return;
       }
@@ -1035,11 +1056,13 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
         }
         liveWss.handleUpgrade(request, socket, head, (ws) => {
           trackWsLifecycle(ws, ip, true);
+          trackOperatorSocket(ws, operatorTokenHash);
           liveWss.emit('connection', ws, request);
         });
       } else {
         eventsWss.handleUpgrade(request, socket, head, (ws) => {
           trackWsLifecycle(ws, ip, false);
+          trackOperatorSocket(ws, operatorTokenHash);
           eventsWss.emit('connection', ws, request);
         });
       }
