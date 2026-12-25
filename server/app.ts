@@ -1724,8 +1724,12 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
     // Do not persist orphaned active calls after an orderly process shutdown.
     // WebSocket close handlers intentionally preserve a short reconnect window
     // during normal operation; shutdown must override that behavior.
-    for (const call of store.listCalls()) {
-      if (call.status === 'active') store.endCallSession(call.id, 'failed');
+    try {
+      for (const call of store.listCalls()) {
+        if (call.status === 'active') store.endCallSession(call.id, 'failed');
+      }
+    } catch {
+      // A damaged database must not prevent sockets and the DB handle closing.
     }
     dbHandle.close();
   };
