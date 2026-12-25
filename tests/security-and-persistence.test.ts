@@ -646,11 +646,27 @@ test('operator logout invalidates outstanding WebSocket tickets from that sessio
     assert.equal(ticketResponse.status, 200);
     const { ticket } = await ticketResponse.json() as { ticket: string };
 
+    const activeTicketResponse = await fetch(`${srv.baseUrl}/api/auth/ws-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'events' }),
+    });
+    const { ticket: activeTicket } = await activeTicketResponse.json() as { ticket: string };
+    const activeConnection = await connectWs(
+      `${srv.wsBaseUrl}/ws/events?ticket=${encodeURIComponent(activeTicket)}`,
+      { Origin: srv.baseUrl },
+    );
+    assert.equal(activeConnection.ok, true);
+    if (!activeConnection.ok) return;
+    const closed = new Promise<void>((resolve) => activeConnection.ws.once('close', () => resolve()));
+
     const logout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(logout.status, 200);
+    await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(new Error('WebSocket remained open after logout')), 1000))]);
+    assert.equal(activeConnection.ws.readyState, WebSocket.CLOSED);
 
     const replay = await connectWs(
       `${srv.wsBaseUrl}/ws/events?ticket=${encodeURIComponent(ticket)}`,
