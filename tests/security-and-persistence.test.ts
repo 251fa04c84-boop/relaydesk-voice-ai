@@ -658,14 +658,20 @@ test('operator logout invalidates outstanding WebSocket tickets from that sessio
     );
     assert.equal(activeConnection.ok, true);
     if (!activeConnection.ok) return;
-    const closed = new Promise<void>((resolve) => activeConnection.ws.once('close', () => resolve()));
+    const closed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket remained open after logout')), 1000);
+      activeConnection.ws.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
 
     const logout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(logout.status, 200);
-    await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(new Error('WebSocket remained open after logout')), 1000))]);
+    await closed;
     assert.equal(activeConnection.ws.readyState, WebSocket.CLOSED);
 
     const replay = await connectWs(
