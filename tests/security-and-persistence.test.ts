@@ -1993,7 +1993,7 @@ test('/api/relay/turn rejects a staged session from before server restart', asyn
     });
     assert.equal(rejected.status, 409);
     assert.equal(runnerCalls.length, 0);
-    assert.equal(second.store.getCallSession(callId)?.status, 'completed');
+    assert.equal(second.store.getCallSession(callId)?.status, 'failed');
     assert.equal(second.store.getSnapshot().tickets.some((ticket) => ticket.callId === callId), false);
   } finally {
     if (second) await second.cleanup();
