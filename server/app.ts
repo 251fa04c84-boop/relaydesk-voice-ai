@@ -13,10 +13,11 @@ import type {
 } from '../src/types/voice.ts';
 import { openDatabase, resolveDefaultDbPath } from './db.ts';
 import { RelayDeskStore } from './store.ts';
-import { OperatorAuthService } from './auth.ts';
+import { OperatorAuthService, type OperatorSession } from './auth.ts';
 import {
   buildCandidateWebhookUrls,
   buildCandidateWsUrls,
+  parseUpgradeRequestUrl,
   escapeXml,
   getClientIp,
   isTrustedCloudflareProxyRequest,
@@ -435,8 +436,13 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
   });
 
   app.post('/api/auth/ws-ticket', auth.requireAuth, (req: Request, res: Response) => {
+    const operator = (req as Request & { operator?: OperatorSession }).operator;
+    if (!operator) {
+      res.status(401).json({ error: 'Sign in required to create a WebSocket ticket.' });
+      return;
+    }
     const purpose = req.body?.purpose === 'live' ? 'live' : 'events';
-    const issued = auth.issueWsTicket('Operator', purpose);
+    const issued = auth.issueWsTicket(operator, purpose);
     res.json(issued);
   });
 
@@ -985,7 +991,11 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
 
   server.on('upgrade', (request, socket, head) => {
     const ip = getClientIp(request);
-    const parsedUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    const parsedUrl = parseUpgradeRequestUrl(request.url, request.headers.host);
+    if (!parsedUrl) {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
+    }
     const pathname = parsedUrl.pathname;
 
     if (totalWsConnections >= maxWsTotal || (wsConnectionsByIp.get(ip) ?? 0) >= maxWsPerIp) {
