@@ -13,7 +13,23 @@ import { RelayDeskStore } from '../server/store.ts';
 import { WebSocket } from 'ws';
 import { createRelayDeskServer, type RelayDeskServerOptions } from '../server/app.ts';
 import { resolveListenHost } from '../server/config.ts';
-import { buildCandidateWebhookUrls, computeTwilioSignature, getClientIp } from '../server/security.ts';
+import { buildCandidateWebhookUrls, computeTwilioSignature, getClientIp, parseUpgradeRequestUrl, SlidingWindowRateLimiter } from '../server/security.ts';
+
+test('rate limiter enforces a hard key cap and evicts least-recently-used buckets', () => {
+  const limiter = new SlidingWindowRateLimiter(2);
+  assert.equal(limiter.check('client-a', 1, 10_000, 100).allowed, true);
+  assert.equal(limiter.check('client-b', 1, 10_000, 100).allowed, true);
+  assert.equal(limiter.check('client-a', 1, 10_000, 101).allowed, false);
+  // A is now most-recently used; adding C evicts B, not A.
+  assert.equal(limiter.check('client-c', 1, 10_000, 102).allowed, true);
+  assert.equal(limiter.check('client-a', 1, 10_000, 103).allowed, false);
+  assert.equal(limiter.check('client-b', 1, 10_000, 104).allowed, true);
+});
+
+test('WebSocket upgrade URL parsing rejects malformed Host values without throwing', () => {
+  assert.equal(parseUpgradeRequestUrl('/ws/events?ticket=abc', 'bad host'), null);
+  assert.equal(parseUpgradeRequestUrl('/ws/events', 'relaydesk.example')?.pathname, '/ws/events');
+});
 
 test('listen host defaults to loopback only in production and honors explicit overrides', () => {
   assert.equal(resolveListenHost(undefined, 'production'), '127.0.0.1');
@@ -596,6 +612,42 @@ test('WebSocket /ws/events enforces origin checks and single-use auth tickets', 
     const replay = await connectWs(
       `${srv.wsBaseUrl}/ws/events?ticket=${encodeURIComponent(ticket)}`,
       { Origin: srv.baseUrl }
+    );
+    assert.equal(replay.ok, false);
+    assert.equal(replay.statusCode, 401);
+  } finally {
+    await srv.cleanup();
+  }
+});
+
+test('operator logout invalidates outstanding WebSocket tickets from that session', async () => {
+  const srv = await startTempServer({ operatorPassword: 'EnvOperatorPassword!99' });
+  try {
+    const login = await fetch(`${srv.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'EnvOperatorPassword!99' }),
+    });
+    assert.equal(login.status, 200);
+    const { token } = await login.json() as { token: string };
+
+    const ticketResponse = await fetch(`${srv.baseUrl}/api/auth/ws-ticket`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'events' }),
+    });
+    assert.equal(ticketResponse.status, 200);
+    const { ticket } = await ticketResponse.json() as { ticket: string };
+
+    const logout = await fetch(`${srv.baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(logout.status, 200);
+
+    const replay = await connectWs(
+      `${srv.wsBaseUrl}/ws/events?ticket=${encodeURIComponent(ticket)}`,
+      { Origin: srv.baseUrl },
     );
     assert.equal(replay.ok, false);
     assert.equal(replay.statusCode, 401);
