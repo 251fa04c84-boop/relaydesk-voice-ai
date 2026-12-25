@@ -15,6 +15,13 @@ import { createRelayDeskServer, type RelayDeskServerOptions } from '../server/ap
 import { resolveListenHost } from '../server/config.ts';
 import { buildCandidateWebhookUrls, computeTwilioSignature, getClientIp, parseUpgradeRequestUrl, SlidingWindowRateLimiter } from '../server/security.ts';
 
+test('Twilio legacy form signature calculation deduplicates repeated array values', () => {
+  const url = 'https://relaydesk.example/twilio/voice';
+  const repeated = computeTwilioSignature('test-token', url, { To: ['+14155550123', '+14155550123'] });
+  const single = computeTwilioSignature('test-token', url, { To: ['+14155550123'] });
+  assert.equal(repeated, single);
+});
+
 test('rate limiter enforces a hard key cap and evicts least-recently-used buckets', () => {
   const limiter = new SlidingWindowRateLimiter(2);
   assert.equal(limiter.check('client-a', 1, 10_000, 100).allowed, true);
