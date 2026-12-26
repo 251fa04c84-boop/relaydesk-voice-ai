@@ -180,6 +180,24 @@ test('simulation recognizes vehicle lockout and extracts parking location and ve
   assert.match(result.replyText, /Please confirm this simulated dispatch request/);
 });
 
+test('simulation recognizes an explicit towing request', async () => {
+  const fake = fakeStore();
+  const result = await runSimulationTurn({
+    agent: dispatchAgent,
+    callId: 'call-towing',
+    history: [],
+    callerText: "I need a tow for my red Ford Escape on I-80 exit 12.",
+    store: fake.store as never,
+  });
+
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]?.name, 'prepareDispatch');
+  assert.equal(fake.calls[0]?.args.issue, 'Towing required');
+  assert.equal(fake.calls[0]?.args.location, 'I-80 exit 12');
+  assert.equal(fake.calls[0]?.args.vehicle, 'red Ford Escape');
+  assert.match(result.replyText, /Please confirm this simulated dispatch request/);
+});
+
 test('simulation recognizes fuel delivery requests and extracts location and vehicle', async () => {
   const fake = fakeStore();
   const result = await runSimulationTurn({
