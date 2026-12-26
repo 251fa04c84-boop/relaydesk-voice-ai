@@ -1328,6 +1328,7 @@ test('SQLite persistence survives full server close and restart', async () => {
       { issue: 'Towing required', expected: 'Unit 04 · Heavy Tow' },
       { issue: 'Vehicle lockout', expected: 'Unit 11 · Rapid Assist' },
       { issue: 'Engine stalled', expected: 'Unit 07 · Utility Van' },
+      { issue: 'Ran out of gas', expected: 'Unit 09 · Fuel Assist' },
     ];
 
     const initialTicketCount = first.store.getSnapshot().tickets.length;
