@@ -2124,7 +2124,7 @@ test('coordinated worker-thread dispatches across SQLite connections create one 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relaydesk-dispatch-workers-'));
   const dbPath = path.join(tempDir, 'shared.sqlite');
   const setupDb = openDatabase(dbPath);
-  const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2));
+  const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 3));
   const workers: Worker[] = [];
   let startupTimer: ReturnType<typeof setTimeout> | undefined;
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2142,7 +2142,17 @@ test('coordinated worker-thread dispatches across SQLite connections create one 
       import { parentPort, workerData } from 'node:worker_threads';
       const { openDatabase } = await import(${JSON.stringify(dbModuleUrl)});
       const { RelayDeskStore } = await import(${JSON.stringify(storeModuleUrl)});
-      const database = openDatabase(workerData.dbPath);
+      const startupGate = new Int32Array(workerData.gate);
+      // Serialize connection initialization: openDatabase applies schema/journal
+      // pragmas, which must not race across fresh worker connections.
+      while (Atomics.compareExchange(startupGate, 2, 0, 1) !== 0) Atomics.wait(startupGate, 2, 1);
+      let database;
+      try {
+        database = openDatabase(workerData.dbPath);
+      } finally {
+        Atomics.store(startupGate, 2, 0);
+        Atomics.notify(startupGate, 2, 1);
+      }
       try {
         database.db.exec('PRAGMA busy_timeout = 5000;');
         const store = new RelayDeskStore(database.db);
