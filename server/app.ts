@@ -363,8 +363,15 @@ export async function createRelayDeskServer(options: RelayDeskServerOptions = {}
 
   // ── Public minimal health check (NO phone numbers, transcripts, or secrets) ─
   app.get('/api/health', (_req: Request, res: Response) => {
+    try {
+      dbHandle.db.prepare('SELECT 1').get();
+    } catch {
+      res.status(503).json({ ok: false, databaseReady: false });
+      return;
+    }
     res.json({
       ok: true,
+      databaseReady: true,
       geminiConfigured: Boolean(
         process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
       ),
