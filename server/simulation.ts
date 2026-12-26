@@ -142,13 +142,15 @@ export const runSimulationTurn: AgentTurnRunner = async ({ agent, callId, histor
   }
 
   const context = callerContext(history, callerText);
-  const issue = inferIssue(context);
+  // Prefer facts stated in the latest caller turn so corrections override older details.
+  // Fall back to the accumulated caller context when the latest turn adds only one detail.
+  const issue = inferIssue(callerText) ?? inferIssue(context);
   if (!issue) return finish('I can create a simulated dispatch request for a roadside issue. What happened to the vehicle?');
-  const location = extractDispatchLocation(context);
+  const location = extractDispatchLocation(callerText) ?? extractDispatchLocation(context);
   if (!location) {
     return finish('I have the roadside issue, but I need a usable location, such as a road, street address, mile marker, or parking facility and level, before I can prepare the request.');
   }
-  const vehicle = extractVehicle(context);
+  const vehicle = extractVehicle(callerText) ?? extractVehicle(context);
   if (!vehicle) return finish('What vehicle should I include in the request? Please give me its type or make and model.');
 
   const urgent = /\b(injured|injury|fire|in the travel lane|blocking a lane|blocking traffic|collision)\b/i.test(context);
