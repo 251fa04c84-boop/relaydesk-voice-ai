@@ -81,6 +81,47 @@ NODE_ENV=production npm start
 - **Outbound Call Guardrails**: `POST /api/twilio/call` requires operator sign-in, explicit `ENABLE_OUTBOUND_CALLS=true`, strict E.164 format, a `TWILIO_ALLOWED_DESTINATIONS` allowlist unless `TWILIO_ALLOW_ANY_DESTINATION=true` is explicitly enabled, a 60-second same-number cooldown, and hourly/daily rate caps.
 - **Privacy**: Unauthenticated `/api/health` exposes only minimal readiness booleans (no phone numbers, transcripts, or secrets). Outbound/logged phone numbers are masked.
 
+## Differentiation & Impact
+
+### Product thesis
+
+RelayDesk is a **consent-bound roadside dispatch workflow**, not simply a voice chatbot that collects a caller's details. Its defining design choice is that the server treats caller safety, exact detail read-back, fresh affirmative authorization, and duplicate prevention as execution preconditions—not merely instructions in an AI prompt.
+
+### What is enforced in the application
+
+- **Safety gate:** dispatch preparation and execution are blocked unless the caller's latest recorded safety state is explicitly safe; an unsafe or ambiguous state fails closed.
+- **Exact, fresh authorization:** the caller must hear the staged vehicle, issue, and location read back and then explicitly authorize that exact request. A correction, refusal, or intervening agent response invalidates the earlier read-back.
+- **Server-side final check:** the dispatch path re-reads the call and revalidates safety and authorization inside the database transaction immediately before writing the ticket.
+- **Duplicate protection:** a per-call idempotency record prevents a repeated confirmation from creating a second ticket.
+- **Honest execution state:** the current no-key path creates only a local simulated ticket with synthetic units and ETAs. It does not contact a real crew or prove real-world arrival.
+
+These controls are implemented in `server/store.ts` and `server/simulation.ts`, with regression coverage in `tests/simulation.test.ts` and `tests/security-and-persistence.test.ts`.
+
+### Competitive position
+
+Roadside voice assistants and dispatch hotlines are an established hackathon direction; other projects also describe caller approval, job tracking, or simulated dispatch. RelayDesk therefore does **not** claim that roadside voice assistance or read-back confirmation is unique. The defensible distinction to demonstrate is the depth of the execution boundary: safety is rechecked at commit time, authorization is tied to the exact staged details, intervening conversation invalidates stale consent, and duplicate execution is guarded by persistent idempotency.
+
+A README-level feature comparison is not proof that another project lacks these controls. Any competitor comparison should be based on publicly inspectable code and repeatable tests, not assumptions about private implementation or unverified live demos.
+
+### Impact hypothesis and measurement plan
+
+**Intended users:** roadside-assistance callers who need a clear, low-friction way to report a vehicle problem, and dispatch operators who need a reliable, auditable request record.
+
+**Expected value to validate:** fewer incomplete or incorrect requests, fewer accidental duplicate records, and clearer handoff from caller conversation to operator workflow. These are hypotheses, not measured outcomes or customer testimonials.
+
+For a controlled evaluation, run the same scripted scenarios against the workflow and record:
+
+| Measure | How to calculate | Evidence required |
+| --- | --- | --- |
+| Unsafe execution prevention | Unsafe/uncertain scenarios that create zero tickets ÷ all unsafe/uncertain scenarios | Scenario transcript and database state |
+| Authorization enforcement | Missing, ambiguous, stale, or mismatched confirmations that create zero tickets ÷ all invalid-confirmation scenarios | Test result and database state |
+| Detail fidelity | Correct vehicle, issue, and location fields ÷ all completed test requests | Expected-vs-recorded field comparison |
+| Duplicate prevention | Extra tickets created after repeated confirmation | Ticket and idempotency rows |
+| Workflow completion | Valid scenarios reaching exactly one persisted ticket ÷ valid scenarios attempted | Test run and persisted ticket |
+| Caller effort | Number of caller turns and time to a valid ticket | Timestamped, consented test sessions |
+
+Publish actual sample size, scenario set, failures, and test environment with any results. Do not present automated simulation results as evidence of reduced real-world response time, improved safety outcomes, customer adoption, or real dispatch performance. Those require consented user studies and a verified live service integration.
+
 ## Verified Status
 
 - Automated security, auth, signature, outbound restriction, interruption, and SQLite restart tests run via `npm test`.
