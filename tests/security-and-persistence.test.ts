@@ -15,6 +15,23 @@ import { createRelayDeskServer, type RelayDeskServerOptions } from '../server/ap
 import { resolveListenHost } from '../server/config.ts';
 import { buildCandidateWebhookUrls, computeTwilioSignature, getClientIp, parseUpgradeRequestUrl, SlidingWindowRateLimiter } from '../server/security.ts';
 
+test('health reports SQLite readiness and fails closed when the database is unavailable', async () => {
+  const srv = await startTempServer();
+  try {
+    const healthy = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthy.status, 200);
+    assert.equal((await healthy.json() as Record<string, unknown>).databaseReady, true);
+
+    // Simulate a database handle failure without exposing the underlying error.
+    (srv.store as unknown as { db: DatabaseSync }).db.close();
+    const unavailable = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { ok: false, databaseReady: false });
+  } finally {
+    await srv.cleanup();
+  }
+});
+
 test('Twilio legacy form signature calculation deduplicates repeated array values', () => {
   const url = 'https://relaydesk.example/twilio/voice';
   const repeated = computeTwilioSignature('test-token', url, { To: ['+14155550123', '+14155550123'] });
