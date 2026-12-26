@@ -19,6 +19,7 @@ type EventListener = (event: ServerEvent) => void;
 const DISPATCH_CAPABILITIES = [
   { unit: 'Unit 04 · Heavy Tow', matches: /\b(tow|towing|tow truck)\b/i },
   { unit: 'Unit 11 · Rapid Assist', matches: /\b(lockout|locked out|flat tire|tire failure|puncture)\b/i },
+  { unit: 'Unit 09 · Fuel Assist', matches: /\b(fuel delivery|out of fuel|ran out of (?:gas|fuel)|out of gas|empty fuel tank)\b/i },
   { unit: 'Unit 07 · Utility Van', matches: /\b(breakdown|broke down|battery|won't start|will not start|engine stalled|overheat)\b/i },
 ];
 
