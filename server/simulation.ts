@@ -4,7 +4,7 @@ import type { AgentTurnRunner, AgentTurnRunnerResult, RelayTurnMessage } from '.
 function extractDispatchLocation(text: string): string | null {
   const parking = text.match(/\b((?:Pier\s+\d+\s+)?(?:parking deck|parking garage|parking lot)(?:(?:,\s*|\s+on\s+|\s+)(?:level|floor)\s*\d{1,3})?)\b/i);
   if (parking?.[1]) return parking[1].trim().slice(0, 180);
-  const highway = text.match(/\b((?:I|US|SR|State Route|Highway|Route)[-\s]?\d{1,4}(?:\s+(?:East|West|North|South))?(?:\s+(?:near\s+)?mile(?:\s+marker)?\s+\d{1,4}|\s+at\s+exit\s+\d{1,4})?)\b/i);
+  const highway = text.match(/\b((?:I|US|SR|State Route|Highway|Route)[-\s]?\d{1,4}(?:\s+(?:East|West|North|South))?(?:\s+(?:near\s+)?mile(?:\s+marker)?\s+\d{1,4}|\s+(?:at\s+)?exit\s+\d{1,4})?)\b/i);
   if (highway?.[1]) return highway[1].trim().slice(0, 180);
   const address = text.match(/\b(\d{1,6}\s+[A-Za-z0-9 .'-]{2,55}\b(?:Street|St|Road|Rd|Avenue|Ave|Boulevard|Blvd|Drive|Dr|Lane|Ln|Highway|Hwy))\b/i);
   if (address?.[1]) return address[1].trim().slice(0, 180);
