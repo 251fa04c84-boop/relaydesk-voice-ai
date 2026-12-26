@@ -10,25 +10,42 @@ export const GEMINI_MODELS = {
   ttsExpressive: 'gemini-3.8-flash-tts',
 } as const;
 
-// Shared default Interactions API client
-export const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function requireGeminiApiKey(): string {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') {
+    throw new Error('Gemini API key is not configured. Use Relay Turn simulation or configure a server-side key.');
+  }
+  return key;
+}
 
-// Dedicated v1beta client for TTS and audio transcription models
-export const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+let aiClient: GoogleGenAI | undefined;
+let audioClient: GoogleGenAI | undefined;
+let liveClient: GoogleGenAI | undefined;
 
-// Dedicated v1beta client for Gemini Live API WebSocket sessions
-export const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+export function getGeminiAi(): GoogleGenAI {
+  return (aiClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export function getGeminiAudioAi(): GoogleGenAI {
+  return (audioClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export function getGeminiLiveAi(): GoogleGenAI {
+  return (liveClient ??= new GoogleGenAI({
+    apiKey: requireGeminiApiKey(),
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  }));
+}
+
+export type LiveSessionConnectParams = Parameters<GoogleGenAI['live']['connect']>[0];
 
 export interface RelayTurnMessage {
   speaker: 'caller' | 'agent';
@@ -43,10 +60,25 @@ export interface AgentToolDef {
 }
 
 const TOOL_CATALOG: Record<string, AgentToolDef> = {
+  prepareDispatch: {
+    type: 'function',
+    name: 'prepareDispatch',
+    description: 'Validate safe, complete roadside details and return the exact simulated dispatch read-back. This only stages confirmation and never creates a ticket. Say the returned readBackText exactly, then wait for the caller to clearly authorize. Do not call dispatchUnit until they do.',
+    parameters: {
+      type: 'object',
+      properties: {
+        vehicle: { type: 'string', description: 'Exact caller-provided vehicle description.' },
+        issue: { type: 'string', description: 'Exact concise caller issue summary.' },
+        location: { type: 'string', description: 'Exact caller location, road, address, mile marker, or parking facility.' },
+        severity: { type: 'string', description: 'One of routine, priority, or urgent.' },
+      },
+      required: ['vehicle', 'issue', 'location', 'severity'],
+    },
+  },
   dispatchUnit: {
     type: 'function',
     name: 'dispatchUnit',
-    description: 'Create a roadside or field dispatch ticket and assign the next available crew.',
+    description: 'Create a simulated local demo dispatch record only after the caller explicitly authorizes the exact prepared read-back. No real crew is contacted or dispatched.',
     parameters: {
       type: 'object',
       properties: {
@@ -66,27 +98,31 @@ const TOOL_CATALOG: Record<string, AgentToolDef> = {
           type: 'string',
           description: 'One of routine, priority, or urgent.',
         },
+        confirmationToken: {
+          type: 'string',
+          description: 'One-use token returned by prepareDispatch for the exact details the caller just confirmed.',
+        },
       },
-      required: ['location', 'issue'],
+      required: ['location', 'issue', 'vehicle', 'severity', 'confirmationToken'],
     },
   },
   updateTicketStatus: {
     type: 'function',
     name: 'updateTicketStatus',
-    description: 'Update the status of an open dispatch ticket (dispatched, en_route, or resolved).',
+    description: 'Update only a simulated local demo record using its exact confirmation code. This does not contact a real driver or crew and does not change any real dispatch status. Allowed demo transitions are dispatched to en_route to resolved.',
     parameters: {
       type: 'object',
       properties: {
         code: {
           type: 'string',
-          description: 'Dispatch confirmation code such as HD-4821. Leave blank to update latest ticket.',
+          description: 'Required dispatch confirmation code such as HD-4821.',
         },
         status: {
           type: 'string',
-          description: 'Target status: dispatched, en_route, or resolved.',
+          description: 'Required next status: en_route or resolved.',
         },
       },
-      required: ['status'],
+      required: ['code', 'status'],
     },
   },
   checkAvailability: {
@@ -201,7 +237,10 @@ const TOOL_CATALOG: Record<string, AgentToolDef> = {
 };
 
 export function getAgentInteractionTools(agent: VoiceAgent): AgentToolDef[] {
-  return agent.toolNames
+  const toolNames = agent.toolNames.includes('dispatchUnit') && !agent.toolNames.includes('prepareDispatch')
+    ? [...agent.toolNames, 'prepareDispatch']
+    : agent.toolNames;
+  return toolNames
     .map((name) => TOOL_CATALOG[name])
     .filter((def): def is AgentToolDef => Boolean(def));
 }
@@ -310,7 +349,7 @@ export const runAgentTurn: AgentTurnRunner = async (params) => {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let currentInteraction: any = await ai.interactions.create({
+  let currentInteraction: any = await getGeminiAi().interactions.create({
     ...commonParams,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     input: inputSteps as any,
@@ -332,6 +371,9 @@ export const runAgentTurn: AgentTurnRunner = async (params) => {
           ? call.arguments
           : {};
         const result = params.store.executeToolAction(params.callId, call.name, args);
+        if (result.errorCode === 'TURN_CANCELLED') {
+          throw new Error('Turn cancelled before tool execution.');
+        }
         toolsExecuted.push({ name: call.name, args, result });
         params.store.appendCallMessage(params.callId, {
           speaker: 'tool',
@@ -350,7 +392,7 @@ export const runAgentTurn: AgentTurnRunner = async (params) => {
     );
 
     rollingSteps = [...rollingSteps, ...steps, ...resultSteps];
-    currentInteraction = await ai.interactions.create({
+    currentInteraction = await getGeminiAi().interactions.create({
       ...commonParams,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       input: rollingSteps as any,
@@ -374,7 +416,7 @@ export async function synthesizeSpeechWav(params: {
   const safeText = params.text.trim().slice(0, 600);
   const model = params.model ?? GEMINI_MODELS.ttsFast;
 
-  const interaction = await audioAi.interactions.create({
+  const interaction = await getGeminiAudioAi().interactions.create({
     model,
     input: [
       {
@@ -444,7 +486,7 @@ Cover: call lifecycle, turn-taking & barge-in interruption handling, tool execut
   };
 
   const selected = promptByKind[params.kind];
-  const interaction = await ai.interactions.create({
+  const interaction = await getGeminiAi().interactions.create({
     model: GEMINI_MODELS.relay,
     input: selected.prompt,
     system_instruction:

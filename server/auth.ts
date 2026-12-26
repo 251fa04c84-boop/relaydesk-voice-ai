@@ -20,7 +20,7 @@ export interface OperatorSession {
 }
 
 interface WsTicketEntry {
-  operatorLabel: string;
+  tokenHash: string;
   purpose: 'events' | 'live';
   expiresAt: number;
 }
@@ -289,29 +289,42 @@ export class OperatorAuthService {
     };
   }
 
-  revokeBearerToken(authHeader: string | undefined): void {
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return;
+  revokeBearerToken(authHeader: string | undefined): string | null {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const rawToken = authHeader.slice('Bearer '.length).trim();
-    if (!rawToken) return;
-    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+    if (!rawToken) return null;
+    const tokenHash = hashToken(rawToken);
+    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    for (const [ticket, entry] of this.wsTickets) {
+      if (entry.tokenHash === tokenHash) this.wsTickets.delete(ticket);
+    }
+    return tokenHash;
   }
 
-  issueWsTicket(operatorLabel: string, purpose: 'events' | 'live'): { ticket: string; expiresAt: number } {
+  issueWsTicket(session: OperatorSession, purpose: 'events' | 'live'): { ticket: string; expiresAt: number } {
     this.pruneExpiredTickets();
     const ticket = crypto.randomBytes(24).toString('base64url');
-    const expiresAt = Date.now() + WS_TICKET_TTL_MS;
-    this.wsTickets.set(ticket, { operatorLabel, purpose, expiresAt });
+    const expiresAt = Math.min(Date.now() + WS_TICKET_TTL_MS, session.expiresAt);
+    this.wsTickets.set(ticket, { tokenHash: session.tokenHash, purpose, expiresAt });
     return { ticket, expiresAt };
   }
 
-  consumeWsTicket(ticket: string | null, expectedPurpose: 'events' | 'live'): boolean {
+  consumeWsTicket(ticket: string | null, expectedPurpose: 'events' | 'live'): string | null {
     this.pruneExpiredTickets();
-    if (!ticket) return false;
+    if (!ticket) return null;
     const entry = this.wsTickets.get(ticket);
-    if (!entry) return false;
-    // Always delete immediately so tickets are strictly single-use
+    if (!entry) return null;
+    // Always delete immediately so tickets are strictly single-use.
     this.wsTickets.delete(ticket);
-    return entry.purpose === expectedPurpose && entry.expiresAt > Date.now();
+    if (entry.purpose !== expectedPurpose || entry.expiresAt <= Date.now()) return null;
+    const session = this.db.prepare(
+      'SELECT expires_at FROM sessions WHERE token_hash = ?'
+    ).get(entry.tokenHash) as { expires_at: number } | undefined;
+    if (!session || session.expires_at <= Date.now()) {
+      if (session) this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(entry.tokenHash);
+      return null;
+    }
+    return entry.tokenHash;
   }
 
   private pruneExpiredSessions(): void {

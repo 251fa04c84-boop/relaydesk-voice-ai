@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import type { Request } from 'express';
 
 export interface RateLimitResult {
@@ -12,30 +13,43 @@ export class SlidingWindowRateLimiter {
   private readonly maxKeys: number;
 
   constructor(maxKeys = 5000) {
-    this.maxKeys = maxKeys;
+    this.maxKeys = Number.isFinite(maxKeys) ? Math.max(1, Math.floor(maxKeys)) : 5000;
   }
 
   check(key: string, limit: number, windowMs: number, now = Date.now()): RateLimitResult {
     const cutoff = now - windowMs;
+    const existed = this.buckets.has(key);
     const existing = this.buckets.get(key) ?? [];
     const active = existing.filter((ts) => ts > cutoff);
+
+    if (!existed && this.buckets.size >= this.maxKeys) {
+      // Drop expired entries first. If all entries are active, evict the
+      // least-recently-used key so attacker-controlled key churn cannot grow
+      // this process-local map beyond maxKeys.
+      for (const [candidate, timestamps] of this.buckets) {
+        if (timestamps.every((ts) => ts <= cutoff)) this.buckets.delete(candidate);
+        if (this.buckets.size < this.maxKeys) break;
+      }
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value as string | undefined;
+        if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+      }
+    }
 
     if (active.length >= limit) {
       const oldest = active[0] ?? now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      // Refresh LRU position even for a rejected request.
+      this.buckets.delete(key);
       this.buckets.set(key, active);
       return { allowed: false, retryAfterSec, remaining: 0 };
     }
 
     active.push(now);
+    // Map insertion order is the LRU order; refreshing this key keeps the
+    // active bucket bounded without extending its rate-limit timestamps.
+    this.buckets.delete(key);
     this.buckets.set(key, active);
-
-    if (this.buckets.size > this.maxKeys) {
-      for (const [k, v] of this.buckets) {
-        if (v.every((ts) => ts <= cutoff)) this.buckets.delete(k);
-        if (this.buckets.size <= this.maxKeys) break;
-      }
-    }
 
     return {
       allowed: true,
@@ -66,7 +80,7 @@ export function computeTwilioSignature(
   for (const key of sortedKeys) {
     const raw = params[key];
     if (Array.isArray(raw)) {
-      for (const item of [...raw].map(String).sort()) {
+      for (const item of [...new Set(raw.map(String))].sort()) {
         data += key + item;
       }
     } else if (raw !== undefined && raw !== null) {
@@ -137,17 +151,22 @@ export function validateTwilioWebhookRequest(params: {
 export function buildCandidateWebhookUrls(
   baseUrl: string,
   reqPath: string,
-  req?: { headers: Record<string, unknown>; protocol?: string }
+  req?: { headers: Record<string, unknown>; socket?: object },
+  trustedProxyIps?: string | readonly string[]
 ): string[] {
   const urls = new Set<string>();
   const normalizedBase = baseUrl.replace(/\/+$/, '');
   urls.add(`${normalizedBase}${reqPath}`);
   if (req) {
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    const trustForwarded = isTrustedCloudflareProxyRequest(req as Request, trustedProxyIps);
+    const directProto = req.socket && 'encrypted' in req.socket && (req.socket as { encrypted?: unknown }).encrypted
+      ? 'https'
+      : 'http';
+    const proto = String((trustForwarded && req.headers['x-forwarded-proto']) || directProto)
       .split(',')[0]
       .trim()
       .toLowerCase();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const host = String((trustForwarded && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (host) {
@@ -170,14 +189,15 @@ export function buildCandidateWsUrls(
   urls.add(httpUrl);
 
   if (req) {
+    const trustForwarded = isTrustedCloudflareProxyRequest(req as Request);
     const isEncrypted =
       Boolean(req.socket && 'encrypted' in req.socket && (req.socket as { encrypted?: unknown }).encrypted);
     const defaultProto = isEncrypted ? 'https' : 'http';
-    const protoHeader = String(req.headers['x-forwarded-proto'] || defaultProto)
+    const protoHeader = String((trustForwarded && req.headers['x-forwarded-proto']) || defaultProto)
       .split(',')[0]
       .trim()
       .toLowerCase();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    const host = String((trustForwarded && req.headers['x-forwarded-host']) || req.headers.host || '')
       .split(',')[0]
       .trim();
     if (host) {
@@ -206,6 +226,14 @@ export function parseAllowedOrigins(appUrl: string): Set<string> {
     if (part.trim()) add(part.trim());
   }
   return allowed;
+}
+
+export function parseUpgradeRequestUrl(requestUrl: string | undefined, hostHeader: string | undefined): URL | null {
+  try {
+    return new URL(requestUrl || '/', `http://${hostHeader || 'localhost'}`);
+  } catch {
+    return null;
+  }
 }
 
 export function isOriginAllowed(
@@ -257,12 +285,46 @@ export function maskPhoneNumber(phone: string | null): string | null {
   return `${trimmed.slice(0, 3)}•••${trimmed.slice(-4)}`;
 }
 
-export function getClientIp(req: Pick<Request, 'headers' | 'socket'>): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim().slice(0, 64);
+function normalizeIp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const candidate = value.trim().replace(/^\[([^\]]+)\](?::\d+)?$/, '$1');
+  const normalized = candidate.toLowerCase().startsWith('::ffff:') ? candidate.slice(7) : candidate;
+  return isIP(normalized) ? normalized.toLowerCase() : undefined;
+}
+
+export function parseTrustedProxyIps(value = process.env.TRUSTED_PROXY_IPS || ''): string[] {
+  return [...new Set(value.split(',').map(normalizeIp).filter((ip): ip is string => Boolean(ip)))];
+}
+
+function trustedCloudflareClientIp(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): string | undefined {
+  const peerIp = normalizeIp(req.socket?.remoteAddress);
+  const trustedIps = typeof trustedProxyIps === 'string' ? parseTrustedProxyIps(trustedProxyIps) : trustedProxyIps;
+  if (!peerIp || !trustedIps.includes(peerIp)) return undefined;
+
+  const clientIp = normalizeIp(req.headers['cf-connecting-ip']);
+  const ray = req.headers['cf-ray'];
+  if (!clientIp || typeof ray !== 'string' || !/^[a-f0-9]{16,32}(?:-[a-z]{3})?$/i.test(ray.trim())) {
+    return undefined;
   }
-  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+  return clientIp;
+}
+
+export function isTrustedCloudflareProxyRequest(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): boolean {
+  return trustedCloudflareClientIp(req, trustedProxyIps) !== undefined;
+}
+
+export function getClientIp(
+  req: Pick<Request, 'headers' | 'socket'>,
+  trustedProxyIps: string | readonly string[] = parseTrustedProxyIps()
+): string {
+  const peerIp = normalizeIp(req.socket?.remoteAddress);
+  return trustedCloudflareClientIp(req, trustedProxyIps) || peerIp || 'unknown';
 }
 
 export function escapeXml(value: string): string {

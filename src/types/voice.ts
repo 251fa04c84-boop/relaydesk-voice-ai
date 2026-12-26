@@ -71,6 +71,7 @@ export interface DispatchTicket {
   assignedUnit: string;
   etaMinutes: number;
   status: 'dispatched' | 'en_route' | 'resolved';
+  executionMode: 'simulated';
   createdAt: string;
 }
 

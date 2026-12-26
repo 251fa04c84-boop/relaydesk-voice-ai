@@ -455,7 +455,7 @@ export default function App() {
             }}
             className="min-h-[40px] rounded-md bg-[#D92D41] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE1F33] transition-colors whitespace-nowrap shrink-0"
           >
-            {activeTab === 'console' && isSelectedCallLive ? 'End Call' : 'Start Live Call'}
+            {activeTab === 'console' && isSelectedCallLive ? 'End Call' : 'Start Call Session'}
           </button>
         </header>
 

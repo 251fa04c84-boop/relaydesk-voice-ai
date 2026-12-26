@@ -108,7 +108,8 @@ export function openDatabase(dbPath: string = resolveDefaultDbPath()): DatabaseH
       assigned_unit TEXT NOT NULL,
       eta_minutes INTEGER NOT NULL,
       status TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      execution_mode TEXT NOT NULL DEFAULT 'simulated'
     );
 
     CREATE TABLE IF NOT EXISTS reservations (
@@ -132,6 +133,35 @@ export function openDatabase(dbPath: string = resolveDefaultDbPath()): DatabaseH
       title TEXT NOT NULL,
       detail TEXT NOT NULL,
       created_at TEXT NOT NULL
+    );
+  `);
+
+  // Add provenance to existing ticket tables without removing existing records.
+  const ticketColumns = db.prepare('PRAGMA table_info(tickets)').all() as Array<{ name: string }>;
+  if (!ticketColumns.some((column) => column.name === 'execution_mode')) {
+    db.exec("ALTER TABLE tickets ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'simulated'");
+  }
+
+  // Preserve one original dispatch record per call, even if its ticket is later deleted.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS dispatch_idempotency (
+      call_id TEXT PRIMARY KEY,
+      ticket_id TEXT NOT NULL,
+      confirmation_code TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    INSERT OR IGNORE INTO dispatch_idempotency (
+      call_id, ticket_id, confirmation_code, created_at
+    )
+    SELECT t.call_id, t.id, t.code, t.created_at
+    FROM tickets AS t
+    WHERE t.id = (
+      SELECT t2.id
+      FROM tickets AS t2
+      WHERE t2.call_id = t.call_id
+      ORDER BY t2.created_at DESC, t2.rowid DESC
+      LIMIT 1
     );
   `);
 
