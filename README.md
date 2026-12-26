@@ -1,16 +1,16 @@
 # RelayDesk
 
-**Real-time Twilio Voice AI agent studio and live call desk powered by Twilio ConversationRelay, Google Gemini, and durable SQLite storage.**
+**Voice AI agent studio and operator console built with React, Express, SQLite, Gemini integration paths, and Twilio ConversationRelay support.**
 
-Built for the **Twilio Voice AI Hackathon**, RelayDesk supports both **Track 1 (Voice AI Agent)** utility hotlines and **Track 2 (Voice-First NPC)** interactive characters over real Twilio phone calls or the browser microphone—with operator authentication, fail-closed webhook signature verification, outbound call protections, live function calling, and barge-in interruption handling.
+Built for the **Twilio Voice AI Hackathon**, RelayDesk contains Track 1 utility-agent and Track 2 voice-first NPC workflows, operator authentication, fail-closed Twilio webhook signature verification, outbound-call guardrails, and interruption handling. The repository includes browser-audio and Twilio ConversationRelay integration paths, but a live PSTN call and live Gemini voice session have not yet been independently verified. The no-key Harborline demo is a deterministic text simulation; it does not contact a roadside crew.
 
 ## Included Voice Agents
 
 | Agent | Track | What It Does | Live Tools |
 | --- | --- | --- | --- |
 | **Harborline Dispatch** | Track 1 · Voice AI Agent | Hands-free roadside dispatch demo that triages breakdowns, verifies caller safety, and creates simulated local tickets with synthetic demo units. Operators can update the demo ticket status. | `dispatchUnit`, `updateTicketStatus` |
-| **Hotel Vesper Desk** | Track 1 · Voice AI Agent | After-hours boutique hotel concierge that checks room availability, answers policy questions, and books reservations over voice. | `checkAvailability`, `createReservation` |
-| **Captain Marek** | Track 2 · Voice-First NPC | Weathered keeper of Lighthouse 14 calling through a North Sea storm. Reacts dynamically to caller choices, logs clues, sounds the foghorn, and tracks weather readings. | `recordLighthouseClue`, `toggleFoghorn`, `updateSeaCondition` |
+| **Hotel Vesper Desk** | Track 1 · Voice AI Agent | Configured hotel concierge workflow with local room-inventory and reservation actions; external hotel inventory or a real booking provider is not connected. | `checkAvailability`, `createReservation` |
+| **Captain Marek** | Track 2 · Voice-First NPC | Interactive lighthouse character whose clue log, foghorn state, and sea-condition values are maintained in the app's local state; no physical lighthouse or external weather service is controlled. | `recordLighthouseClue`, `toggleFoghorn`, `updateSeaCondition` |
 
 ## Requirements
 
@@ -125,8 +125,9 @@ Publish actual sample size, scenario set, failures, and test environment with an
 ## Verified Status
 
 - Automated security, auth, signature, outbound restriction, interruption, and SQLite restart tests run via `npm test`.
-- Live Gemini model catalog verified against `@google/genai` `v2.32.0` (`gemini-helium`, `gemini-4-live`, `gemini-3.8-flash-lite-tts`, `gemini-3.8-flash-tts`).
-- Live Twilio PSTN inbound/outbound call verification requires real Twilio credentials and an explicitly approved test number; it has not been executed in this repository environment.
+- The Gemini SDK/model configuration is present; this does not constitute a verified live voice session.
+- Live Twilio PSTN inbound/outbound call verification requires working Twilio credentials, an eligible account/number, a public HTTPS endpoint, and an explicitly approved test call; it has not been completed.
+- Hotel inventory/reservations and Lighthouse actions are application-local demo workflows, not connected third-party services.
 
 ## Architecture
 
