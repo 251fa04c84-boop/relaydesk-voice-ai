@@ -20,6 +20,7 @@ function inferIssue(text: string): string | null {
       ? 'Tire failure; vehicle obstructing the roadside'
       : 'Tire failure';
   }
+  if (/\b(fuel delivery|out of fuel|ran out of (?:gas|fuel)|out of gas|empty (?:fuel )?tank|need(?:s)? fuel)\b/.test(lower)) return 'Fuel delivery';
   if (/\b(engine (?:failure|trouble)|overheat(?:ed|ing)?|broke down|broken down|breakdown)\b/.test(lower)) return 'Vehicle breakdown';
   if (/\b(battery|dead battery|won't start|will not start)\b/.test(lower)) return 'Vehicle will not start';
   return null;
