@@ -180,6 +180,25 @@ test('simulation recognizes vehicle lockout and extracts parking location and ve
   assert.match(result.replyText, /Please confirm this simulated dispatch request/);
 });
 
+test('simulation recognizes fuel delivery requests and extracts location and vehicle', async () => {
+  const fake = fakeStore();
+  const result = await runSimulationTurn({
+    agent: dispatchAgent,
+    callId: 'call-fuel-delivery',
+    history: [],
+    callerText: "I ran out of gas in my blue Honda Civic on I-95 mile 22.",
+    store: fake.store as never,
+  });
+
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]?.name, 'prepareDispatch');
+  assert.equal(fake.calls[0]?.args.issue, 'Fuel delivery');
+  assert.equal(fake.calls[0]?.args.location, 'I-95 mile 22');
+  assert.equal(fake.calls[0]?.args.vehicle, 'blue Honda Civic');
+  assert.match(result.replyText, /Please confirm this simulated dispatch request/);
+  assert.match(result.replyText, /no real crew is contacted/i);
+});
+
 test('simulation preserves highway mile references without the words near mile marker', async () => {
   const fake = fakeStore();
   await runSimulationTurn({
