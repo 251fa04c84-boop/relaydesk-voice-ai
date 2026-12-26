@@ -226,6 +226,29 @@ test('simulation extracts parking facility locations when level is introduced by
   assert.equal(fake.calls[0]?.args.issue, 'Vehicle lockout');
 });
 
+test('simulation lets the latest caller turn correct a previously stated location', async () => {
+  const fake = fakeStore();
+  const first = await runSimulationTurn({
+    agent: dispatchAgent, callId: 'call-location-correction', history: [],
+    callerText: "My car has a flat tire on I-90 mile 14.", store: fake.store as never,
+  });
+  assert.match(first.replyText, /need a usable location|What vehicle/i);
+
+  const second = await runSimulationTurn({
+    agent: dispatchAgent, callId: 'call-location-correction',
+    history: [
+      { speaker: 'caller', text: "My car has a flat tire on I-90 mile 14." },
+      { speaker: 'agent', text: first.replyText },
+    ],
+    callerText: "Correction: the location is I-95 mile 22, and it's a black Toyota Camry.",
+    store: fake.store as never,
+  });
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]?.name, 'prepareDispatch');
+  assert.equal(fake.calls[0]?.args.location, 'I-95 mile 22');
+  assert.equal(fake.calls[0]?.args.vehicle, 'black Toyota Camry');
+});
+
 test('simulation requires explicit affirmative authorization after read-back', async () => {
   const fake = fakeStore();
   const initial = await runSimulationTurn({
