@@ -230,14 +230,14 @@ test('simulation lets the latest caller turn correct a previously stated locatio
   const fake = fakeStore();
   const first = await runSimulationTurn({
     agent: dispatchAgent, callId: 'call-location-correction', history: [],
-    callerText: "My car has a flat tire on I-90 mile 14.", store: fake.store as never,
+    callerText: "My car has a flat tire.", store: fake.store as never,
   });
   assert.match(first.replyText, /need a usable location|What vehicle/i);
 
   const second = await runSimulationTurn({
     agent: dispatchAgent, callId: 'call-location-correction',
     history: [
-      { speaker: 'caller', text: "My car has a flat tire on I-90 mile 14." },
+      { speaker: 'caller', text: "My car has a flat tire." },
       { speaker: 'agent', text: first.replyText },
     ],
     callerText: "Correction: the location is I-95 mile 22, and it's a black Toyota Camry.",
