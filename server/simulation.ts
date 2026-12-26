@@ -14,6 +14,7 @@ function extractDispatchLocation(text: string): string | null {
 function inferIssue(text: string): string | null {
   const lower = text.toLowerCase();
   if (/\b(locked my keys inside|keys? locked (?:inside|in)|locked keys in (?:the )?(?:car|vehicle)|vehicle lockout|locked out of (?:my )?(?:car|vehicle))\b/.test(lower)) return 'Vehicle lockout';
+  if (/\b(need(?: a)? tow|need towing|tow(?:ing)? (?:service|truck)|vehicle needs towing|tow my (?:car|vehicle)|transport my vehicle)\b/.test(lower)) return 'Towing required';
   if (/\b(bl(e|o)w(?:n)?\s+(?:a\s+)?tire|flat tire|tire failure|puncture)\b/.test(lower)) {
     return /\b(block(?:ing)?|stuck)\b.{0,30}\b(shoulder|lane|road|traffic)\b/.test(lower) ||
       /\b(shoulder|lane)\b.{0,30}\b(block(?:ed|ing)?)\b/.test(lower)
